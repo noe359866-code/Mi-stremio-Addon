@@ -133,6 +133,10 @@ No hay código de Stremio, ni `manifest.json` de addon, ni handlers
 `catalog/meta/stream`, ni `package.json`. Las únicas coincidencias de palabras
 como "catalog" o "stream" en el código son la heurística de rutas de
 `api_candidates.py` y los *streams* de archivos de Python. No es un addon ni
+> **Actualización posterior:** se añadió `stremio_manifest.py`, una utilidad
+> opt-in que genera un `manifest.json` de Stremio para un dominio y escanea
+> sus rutas habituales (válidas/rechazadas). Sigue sin ser un addon
+> funcional: no implementa handlers `/catalog`, `/meta` ni `/stream`.
 pretende serlo; cualquier hoja de ruta debe centrarse en el analizador.
 
 ## Ronda 3 · Verificación de APIs y enfoque en vídeo

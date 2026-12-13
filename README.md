@@ -23,6 +23,7 @@ Abre el puerto 3000. Para pruebas: `python -m unittest discover -s tests -v`.
 - **`network_security_config.xml`** parseado (dominios con HTTP permitido, pinning) y hallazgos de **exportación implícita** (Android < 12).
 - Secretos ampliados: claves Google/AWS, tokens GitHub/Slack/Stripe/SendGrid/Mailgun, JWT y claves privadas, siempre redactados.
 - Filtro y exportación JSON, con hash SHA-256 del archivo.
+- **Generador de `manifest.json` de Stremio** por dominio, con escaneo opcional de las rutas habituales y veredicto válida/rechazada (ver más abajo).
 - Sin ejecutar ni extraer archivos del APK. Procesamiento en memoria; no se guarda el APK en disco.
 - Límites de archivos, tamaño expandido y hallazgos; un análisis simultáneo.
 
@@ -31,6 +32,48 @@ Abre el puerto 3000. Para pruebas: `python -m unittest discover -s tests -v`.
 Solo para apps propias o con autorización. Los hallazgos no confirman APIs activas ni vulnerabilidades. Las cadenas cifradas, ofuscadas o construidas en tiempo de ejecución pueden pasar desapercibidas. No se descompila DEX ni se realiza análisis dinámico. La detección de secretos es heurística, no exhaustiva. Se ocultan consultas, fragmentos, credenciales en URLs y segmentos largos de ruta; aun así, revisa el reporte antes de compartirlo, pues los nombres de archivos o rutas podrían contener información sensible.
 
 Servidor de desarrollo sin autenticación: no lo expongas a Internet como servicio público. Para producción añade autenticación, TLS, límites de carga en un proxy y aislamiento con cuotas de CPU y memoria. Los APK se envían al servidor, no se analizan en el navegador.
+
+## Desplegar en Railway
+
+El servidor funciona tal cual en Railway (o en cualquier PaaS que inyecte
+`$PORT`):
+
+1. **Sube la rama a GitHub.** Railway despliega desde un repositorio; esta rama ya
+   está publicada como `arena/d134db3b-mi-stremio-addon`.
+2. **New Project → Deploy from GitHub repo →** elige `noe359866-code/Mi-stremio-Addon`
+   y la rama que quieras desplegar.
+3. No hay variables obligatorias. Railway inyecta `PORT` y el servidor lo usa;
+   también puede leer el `Procfile` (`web: python server.py`) o el
+   `railway.json` incluido (comando de inicio y healthcheck `/healthz`).
+4. En **Settings → Networking → Generate Domain** obtienes la URL pública.
+   Comprueba `https://tu-proyecto.up.railway.app/healthz` → `{"ok":true}`.
+5. En la web, pestaña **Manifest Stremio**, pega tu dominio y lanza el escaneo:
+   ya tendrá salida a Internet y verás las rutas **válidas** y **rechazadas** de
+   verdad. La app no guarda nada en disco, así que no necesitas volumen.
+
+Detalles que importan en producción:
+
+- **`$PORT`**: `server.py` escucha en `0.0.0.0:$PORT` (por defecto 3000 en local)
+  y activa `daemon_threads` para no colgar el contenedor al reiniciar.
+- **Healthcheck**: `GET /healthz` responde `{"ok":true}` sin tocar red.
+- **Escaneo**: 16 rutas (normal) o hasta 40 (amplia) en paralelo (8 hilos), 8 s
+  por petición y 70 s de presupuesto total. `POST /api/stremio/scan` usará la red
+  del contenedor. En modo amplio cada escaneo hace más peticiones salientes.
+- **Límite de peticiones**: 30/minuto por IP. Ajusta `RATE_LIMIT` (por ejemplo
+  `RATE_LIMIT=120`) si esperas más tráfico; el escaneo de endpoints añade hasta
+  6 peticiones salientes por operación.
+- **Un escaneo a la vez** por proceso (`429` si llega otro). Para más tráfico,
+  sube réplicas o añade una cola; el servidor es de un solo proceso.
+- **SSRF**: se bloquean IP privadas/reservadas. En Railway el contenedor puede
+  resolver servicios internos, así que esa validación (y no exponer el servicio
+  públicamente sin autenticación) sigue siendo necesaria.
+- **Logs**: el servidor registra métodos y rutas, no cuerpos ni credenciales. Aun
+  así, revisa los logs de Railway antes de hacerlos públicos.
+- **TLS**: Railway termina HTTPS; deja que lo haga el proxy y no lo desactives.
+
+Con el CLI de Railway también sirve `railway up` desde la raíz del repo. Si
+prefieres un `Dockerfile`, basta con `FROM python:3.11-slim`, copiar el proyecto y
+`CMD ["python", "server.py"]`; no hay dependencias que instalar.
 
 ## Analizar desde GitHub Actions
 
@@ -106,6 +149,94 @@ python cli.py --code 5842501
 
 La cadena código → MediaFire → APK está cubierta con respuestas simuladas. No se ha confirmado la descarga real del código `5842501`: el entorno de desarrollo no tiene acceso a ese proveedor. La compatibilidad depende del formato de respuesta actual de AFTVnews.
 
+## Generador y escáner de manifest de Stremio (web)
+
+La pestaña **Manifest Stremio** del servidor web (botón superior) hace dos cosas
+en un solo paso:
+
+1. **Genera** un `manifest.json` de Stremio coherente para el dominio que pegues
+   (`id`, `version`, `name`, `resources`, `types`, `catalogs`, `idPrefixes`,
+   `logo`, `behaviorHints.configurable`…). El `id` se deriva del dominio
+   (`addon.ejemplo.com` → `com.ejemplo.addon`) y puedes ajustar nombre, versión,
+   recursos, tipos, prefijos, logo y catálogos. El JSON se valida al generarse y
+   se puede copiar o descargar como `manifest.json`.
+2. **Escanea** el dominio para llenar una tabla de **válidas** y **rechazadas**
+   con latencia, código HTTP, redirección final y aviso si baja de HTTPS a HTTP.
+   Hay dos alcances:
+   - **Normal (16 rutas)**: `/manifest.json`, `/stremio/manifest.json`,
+     `/addon/manifest.json`, `/api/manifest.json`, `/manifest`,
+     `/v1/manifest.json`, `/v2/manifest.json`, `/config/manifest.json`,
+     `/configure/manifest.json`, `/user/manifest.json`, `/u/manifest.json`,
+     `/me/manifest.json`, `/stremio/v1/manifest.json`, `/stremio/addon/manifest.json`,
+     el subdominio `www` y el equivalente HTTP.
+   - **Amplia (hasta 40 rutas)**: añade barridos bajo `/stremio`, `/addon`,
+     `/api`, `/v1`, `/config`, `/configure`, `/user`, `/u`, `/me` y los
+     subdominios `addon.`, `api.` y `stremio.`. Pensada para addons cuyo
+     manifest **solo** existe en una ruta personalizada.
+   - **Rutas personalizadas** (hasta 8, van primero): acepta rutas
+     (`/mi-ruta/manifest.json`) o **URLs completas** de manifest
+     (`https://mi-dominio.com/propio/manifest.json`). Si pegas directamente una
+     URL de manifest en el dominio, se sondea solo esa.
+3. **Comprueba si el manifest da contenido** (automático al escanear). Un 200 no
+   garantiza nada: para cada manifest válido se consulta su primer catálogo
+   (`/catalog/<tipo>/<id>.json`) y, como comprobación opcional, un stream de
+   ejemplo. El resultado por ruta es **con contenido** (≥1 elemento),
+   **vacío** (`metas: []` con 200), **sin contenido** (forma incorrecta),
+   **error HTTP** o **bloqueada**. El resumen del escaneo añade
+   `empty_manifests` y la tabla marca «200 sin contenido».
+   Los resultados se presentan en una **tabla agrupada** con tres bloques:
+   **200** (responden 2xx), **Error** (4xx/5xx, timeout, DNS/TLS, omitida) y
+   **Otros** (HTML, JSON que no es manifest, bloqueada). Cada fila muestra ruta,
+   código, veredicto, contenido, latencia y detalle; los filtros 200/Error/Otros
+   aíslan un grupo y **↓ CSV** exporta la tabla. La vista **Detalle** conserva
+   las tarjetas con toda la información (manifest, contenido, incidencias).
+   Matiz: un catálogo vacío puede ser legítimo (requiere búsqueda, filtros o
+   configuración previa); se informa, no se sentencia.
+4. **Prueba los endpoints del addon** (opt-in, cuarto paso) cuando hay un
+   manifest válido: construye `/catalog/…`, `/meta/…`,
+   `/stream/movie/tt1375666.json`, `/subtitles/…` o `/addon_catalog.json` según
+   los recursos declarados y comprueba la forma de la respuesta. Usa ids de
+   ejemplo; no inventa catálogos ni credenciales.
+
+Cómo se decide el veredicto:
+
+| Resultado | Criterio |
+| --- | --- |
+| **válida** | HTTP 2xx, cuerpo JSON con `id`, `version`, `name`, `resources` y `types` correctos. Se muestra id, versión, recursos, tipos y nº de catálogos. |
+| **válida con avisos** | Cumple lo obligatorio, pero usa tipos/recursos no estándar, declara catálogos sin el recurso `catalog` (o al revés) o pone `idPrefixes`/`logo` mal formados. |
+| **no es un manifest** | Responde HTML o login, un JSON que no es objeto, o un objeto al que le faltan campos obligatorios (se listan). |
+| **sin respuesta** | 404/403/429/5xx, timeout, DNS o TLS fallido. Se indica el código y el motivo. |
+| **bloqueada** | Destino privado/reservado o URL con credenciales: no se sondea (protección SSRF). |
+
+Los enlaces de resultado apuntan a `stremio://…` (instalar en la app) y a
+Stremio Web. La web no publica nada: para que el addon exista de verdad, el
+dominio debe servir ese JSON en la URL indicada. Un 200 confirma que la ruta
+existe y tiene forma de manifest; **no** demuestra que los handlers funcionen ni
+autoriza su uso.
+
+El escaneo es **opt-in** (casilla marcada por defecto en esta vista), no envía
+credenciales, tiene timeout por petición y presupuesto total, y solo trabaja con
+un dominio a la vez. En este entorno de desarrollo la salida a Internet está
+restringida, así que las pruebas de dominios reales deben ejecutarse en tu
+máquina o servidor. Código: `stremio_manifest.py`; pruebas:
+`tests/test_stremio_manifest.py`.
+
+### Interfaz y control de errores
+
+- Diseño oscuro con sistema de tokens (colores, radios, sombras), indicadores de
+  estado, métricas, insignias por veredicto, filtros por resultado y vista
+  responsive. El formulario se guarda en `localStorage` y hay atajo
+  `Ctrl/⌘+Enter`.
+- Cliente: tiempo máximo por petición con `AbortController`, mensajes por tipo
+  (`429`, `5xx`, red caída, JSON ilegible), avisos flotantes (toasts), estados de
+  carga con spinner, validación del dominio en vivo y validación previa del APK
+  (extensión, tamaño, archivo vacío). Botones bloqueados mientras se opera.
+- Servidor: errores JSON claros (`400`/`404`/`429`/`500`), límite de
+  **30 peticiones por minuto e IP** (`RATE_LIMIT`, `0` lo desactiva), una
+  operación pesada a la vez (`429`), cuerpos limitados y cabeceras
+  `Content-Security-Policy`, `X-Frame-Options: DENY`, `Referrer-Policy:
+  no-referrer` y `nosniff`. Los logs no guardan cuerpos ni query strings.
+
 ## Análisis estructurado (versión 3)
 
 Además de buscar cadenas, ahora se parsean las estructuras binarias de Android
@@ -171,5 +302,7 @@ MediaFire admite además `data-scrambled-url` Base64 y redirecciones literales r
 
 **Identidad del proyecto:** este repositorio es **APK Lens**, un analizador
 estático de APK. El nombre del repo (`Mi-stremio-Addon`) es histórico y no
-describe el contenido: no es un addon de Stremio ni pretende serlo. No hay código
-de Stremio ni de addons; todo el proyecto es el analizador.
+describe el contenido: no es un addon de Stremio. La única pieza relacionada con
+Stremio es la utilidad `stremio_manifest.py` (generar/validar un `manifest.json`
+y escanear las rutas de un dominio), añadida como herramienta aparte; el resto
+del proyecto es el analizador de APK.
