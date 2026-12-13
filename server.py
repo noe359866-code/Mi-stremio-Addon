@@ -65,8 +65,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = (self.path or '').split('?', 1)[0]
-        if path == '/healthz':
-            return self.reply(200, json.dumps({'ok': True, 'rate_limit': RATE_LIMIT}).encode())
+        if path in ('/healthz', '/health'):
+            return self.reply(200, json.dumps({
+                'ok': True,
+                'app': 'apk-lens',
+                'version': '1.3',
+                'port': int(os.environ.get('PORT', '3000') or 3000),
+                'rate_limit': RATE_LIMIT,
+                'public_dir': ROOT.is_dir(),
+            }).encode())
         if path not in ('/', '/index.html'):
             return self.reply(404, b'Not found', 'text/plain; charset=utf-8')
         self.reply(200, (ROOT / 'index.html').read_bytes(), 'text/html; charset=utf-8')
@@ -220,14 +227,32 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     # Railway (and most PaaS) inject the port through $PORT; bind 0.0.0.0 for the proxy.
+    raw_port = os.environ.get('PORT', '3000')
     try:
-        port = int(os.environ.get('PORT', '3000'))
+        port = int(raw_port)
     except ValueError:
+        print('PORT=%r no es un número; usando 3000.' % raw_port, flush=True)
         port = 3000
-    server = ThreadingHTTPServer(('0.0.0.0', port), Handler)
+    if not (0 < port < 65536):
+        print('PORT=%r fuera de rango; usando 3000.' % raw_port, flush=True)
+        port = 3000
+    print('APK Lens arrancando · puerto=%d · PORT=%r · public=%s · rate_limit=%d'
+          % (port, raw_port, ROOT.is_dir(), RATE_LIMIT), flush=True)
+    if not (ROOT / 'index.html').is_file():
+        print('AVISO: falta public/index.html; la raíz responderá 404.', flush=True)
+    try:
+        server = ThreadingHTTPServer(('0.0.0.0', port), Handler)
+    except OSError as exc:
+        # Typical cause: binding to 127.0.0.1 or a port already in use (bad start command).
+        print('ERROR: no se pudo escuchar en 0.0.0.0:%d (%s). Revisa PORT y que no haya otro proceso.'
+              % (port, exc), flush=True)
+        raise SystemExit(1)
     server.daemon_threads = True
-    print('APK Lens disponible en el puerto %d' % port, flush=True)
-    server.serve_forever()
+    print('APK Lens escuchando en 0.0.0.0:%d · healthcheck en /healthz' % port, flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print('Parando por SIGINT.', flush=True)
 
 
 if __name__ == '__main__':
