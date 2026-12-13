@@ -634,6 +634,134 @@ def probe_endpoints(manifest_url, manifest):
     }}
 
 
+# --------------------------------------------------------------------------
+# ¿El manifest da contenido? (comprobación sobre manifests que responden 200)
+# --------------------------------------------------------------------------
+
+CONTENT_TIMEOUT = 10
+CONTENT_MAX = 6
+
+
+def _catalog_entry(manifest):
+    """Primer catálogo usable (tipo e id válidos) del manifest."""
+    types = [t for t in manifest.get('types') or [] if isinstance(t, str)]
+    for cat in manifest.get('catalogs') or []:
+        if not isinstance(cat, dict):
+            continue
+        ctype = cat.get('type') if cat.get('type') in types else (types[0] if types else None)
+        cid = cat.get('id')
+        if isinstance(cid, str) and cid and ctype:
+            return ctype, cid
+    return None
+
+
+def build_content_checks(manifest_url, manifest):
+    """Endpoints concretos para decidir si el manifest devuelve contenido."""
+    base = manifest_url.rstrip('/')
+    resources = [r for r in (_resource_name(x) for x in manifest.get('resources') or []) if r]
+    types = [t for t in manifest.get('types') or [] if isinstance(t, str)]
+    checks = []
+    entry = _catalog_entry(manifest)
+    if 'catalog' in resources and entry:
+        ctype, cid = entry
+        checks.append({'kind': 'catalog', 'label': 'Catálogo %s/%s' % (ctype, cid),
+                       'url': '%s/catalog/%s/%s.json' % (base, ctype, cid)})
+    if 'stream' in resources and types:
+        kind = 'series' if 'series' in types and 'movie' not in types else 'movie'
+        checks.append({'kind': 'stream', 'label': 'Stream de ejemplo', 'optional': True,
+                       'url': '%s/stream/%s/tt1375666.json' % (base, kind)})
+    return checks[:CONTENT_MAX]
+
+
+def _content_result(check):
+    result = {'kind': check['kind'], 'label': check['label'], 'url': check['url'],
+              'optional': bool(check.get('optional')), 'verdict': 'sin respuesta',
+              'http_status': None, 'items': None, 'content': False, 'detail': '', 'latency_ms': None}
+    started = time.monotonic()
+    try:
+        validate_probe_url(check['url'])
+    except ProbeError as exc:
+        result.update(verdict='bloqueada', detail=str(exc))
+        return result
+    try:
+        status, content_type, body, _final = _fetch_endpoint(check['url'])
+    except HTTPError as exc:
+        result['http_status'] = exc.code
+        result['verdict'] = 'error HTTP'
+        result['detail'] = {401: 'requiere autenticación', 403: 'acceso denegado', 404: 'no existe',
+                            429: 'rate limit'}.get(exc.code, 'error HTTP %s' % exc.code)
+        return result
+    except (URLError, TimeoutError, OSError):
+        result['detail'] = 'timeout, DNS o TLS'
+        return result
+    except ValueError:
+        result['detail'] = 'respuesta o URL con formato no válido'
+        return result
+    finally:
+        result['latency_ms'] = max(0, int((time.monotonic() - started) * 1000))
+    result['http_status'] = status
+    if not 200 <= status < 300:
+        result['verdict'] = 'error HTTP'
+        result['detail'] = 'el servidor respondió HTTP %s' % status
+        return result
+    try:
+        data = json.loads(body.lstrip(b'\xef\xbb\xbf \t\r\n').decode('utf-8', 'replace'), strict=False)
+    except ValueError:
+        result.update(verdict='respuesta no JSON', detail='responde %s, no JSON' % (content_type or 'sin tipo'))
+        return result
+    if not isinstance(data, dict):
+        result.update(verdict='respuesta no JSON', detail='el JSON no es un objeto')
+        return result
+    if check['kind'] == 'catalog':
+        metas = data.get('metas')
+        if not isinstance(metas, list):
+            result.update(verdict='sin contenido', detail='no trae "metas"; no devuelve catálogo')
+            return result
+        result['items'] = len(metas)
+        if not metas:
+            result.update(verdict='vacío',
+                          detail='responde 200 pero devuelve 0 elementos (metas: [])')
+            return result
+        first = metas[0] if isinstance(metas[0], dict) else {}
+        result.update(verdict='con contenido', content=True,
+                      detail='%d elemento(s) · primero: %s' % (
+                          len(metas), str(first.get('name') or first.get('id') or '?')[:48]))
+        return result
+    streams = data.get('streams')
+    if not isinstance(streams, list):
+        result.update(verdict='sin contenido', detail='no trae "streams"')
+        return result
+    result['items'] = len(streams)
+    if not streams:
+        result.update(verdict='vacío', detail='0 streams para el id de ejemplo')
+        return result
+    result.update(verdict='con contenido', content=True, detail='%d stream(s) disponibles' % len(streams))
+    return result
+
+
+def check_manifest_content(manifest_url, manifest):
+    """Prueba si el manifest devuelve contenido real (catálogo) o solo responde 200."""
+    checks = build_content_checks(manifest_url, manifest)
+    if not checks:
+        return {'checks': [], 'summary': {
+            'checked': 0, 'with_content': 0, 'used': False,
+            'high_confidence': bool(manifest_url), 'note': 'El manifest no expone un catálogo consultable.'}}
+    with ThreadPoolExecutor(max_workers=min(PARALLEL, len(checks))) as pool:
+        results = list(pool.map(_content_result, checks))
+    with_content = sum(r['content'] for r in results if not r['optional'])
+    used = any(r.get('http_status') is not None for r in results)
+    return {'checks': results, 'summary': {
+        'checked': len(results),
+        'with_content': with_content,
+        'used': used,
+        'high_confidence': bool(manifest_url),
+        'note': ('Consultado %s/catalog con el primer catálogo del manifest. '
+                 '"Con contenido" = devuelve al menos un elemento. El catálogo puede estar '
+                 'vacío sin que el addon esté roto (búsquedas, filtros o catálogo temporalmente sin datos).'
+                 % manifest_url.rstrip('/')),
+    }}
+
+
 def _scan_one(url, deadline):
     if time.monotonic() > deadline:
         skipped = _base_result(url)
@@ -651,6 +779,14 @@ def scan_target(raw, deadline_seconds=TOTAL_BUDGET, extra_routes=None, mode='aut
     with ThreadPoolExecutor(max_workers=workers) as pool:
         results = list(pool.map(lambda url: _scan_one(url, deadline), candidates))
     valid = [r for r in results if r['valid']]
+    # "200 pero vacío": comprobar si el manifest válido entrega contenido real.
+    for item in valid[:3]:
+        try:
+            item['content'] = check_manifest_content(item['url'], item.get('manifest_obj') or {})
+        except Exception:
+            item['content'] = {'checks': [], 'summary': {'checked': 0, 'with_content': 0,
+                                                         'used': False, 'high_confidence': True,
+                                                         'note': 'No se pudo consultar el contenido.'}}
     rejected = [r for r in results if r['verdict'] in ('no es un manifest', 'rechazada')]
     no_answer = [r for r in results if r['verdict'] in ('sin respuesta', 'omitida')]
     blocked = [r for r in results if r['verdict'] == 'bloqueada']
@@ -661,6 +797,9 @@ def scan_target(raw, deadline_seconds=TOTAL_BUDGET, extra_routes=None, mode='aut
         'errors': sum(r['verdict'] == 'sin respuesta' for r in results),
         'fastest_ms': min([r['latency_ms'] for r in results if r.get('latency_ms') is not None] or [0]) or None,
         'valid': len(valid),
+        'empty_manifests': sum(1 for r in valid
+                               if (r.get('content') or {}).get('summary', {}).get('used')
+                               and not (r.get('content') or {}).get('summary', {}).get('with_content')),
         'rejected': len(rejected),
         'no_answer': len(no_answer),
         'blocked': len(blocked),
@@ -821,6 +960,7 @@ def build_report(raw, options=None, scan=True, extra_routes=None, endpoints=Fals
 
 
 __all__ = ['ManifestError', 'RESOURCES', 'TYPES', 'build_candidates', 'build_report',
+           'build_content_checks', 'check_manifest_content',
            'COMMON_ROUTES', 'WIDE_ROUTES', 'normalize_manifest_url', 'MAX_CANDIDATES', 'WIDE_CANDIDATES',
            'check_endpoint', 'clean_extra_routes', 'probe_endpoints', 'suggest_endpoints',
            'check_manifest_url', 'default_addon_id', 'generate_manifest', 'install_links',

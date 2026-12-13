@@ -177,11 +177,20 @@ en un solo paso:
      (`/mi-ruta/manifest.json`) o **URLs completas** de manifest
      (`https://mi-dominio.com/propio/manifest.json`). Si pegas directamente una
      URL de manifest en el dominio, se sondea solo esa.
-3. **Prueba los endpoints del addon** (cuarto paso, opt-in) cuando hay un
-   manifest válido: construye `/catalog/<tipo>/<id>.json`, `/meta/…`,
+3. **Comprueba si el manifest da contenido** (automático al escanear). Un 200 no
+   garantiza nada: para cada manifest válido se consulta su primer catálogo
+   (`/catalog/<tipo>/<id>.json`) y, como comprobación opcional, un stream de
+   ejemplo. El resultado por ruta es **con contenido** (≥1 elemento),
+   **vacío** (`metas: []` con 200), **sin contenido** (forma incorrecta),
+   **error HTTP** o **bloqueada**. El resumen del escaneo añade
+   `empty_manifests` y la tabla marca «200 sin contenido».
+   Matiz: un catálogo vacío puede ser legítimo (requiere búsqueda, filtros o
+   configuración previa); se informa, no se sentencia.
+4. **Prueba los endpoints del addon** (opt-in, cuarto paso) cuando hay un
+   manifest válido: construye `/catalog/…`, `/meta/…`,
    `/stream/movie/tt1375666.json`, `/subtitles/…` o `/addon_catalog.json` según
-   los recursos declarados y comprueba la forma de la respuesta (`metas`,
-   `streams`). Usa ids de ejemplo; no inventa catálogos ni credenciales.
+   los recursos declarados y comprueba la forma de la respuesta. Usa ids de
+   ejemplo; no inventa catálogos ni credenciales.
 
 Cómo se decide el veredicto:
 

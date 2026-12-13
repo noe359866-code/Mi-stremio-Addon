@@ -387,6 +387,7 @@ details.advanced .advanced-body{padding:0 13px 14px;display:grid;gap:14px}
           <div class="mini"><h4><span class="badge ok">válida</span></h4><p>HTTP 2xx, cuerpo JSON con <code>id</code>, <code>version</code>, <code>name</code>, <code>resources</code> y <code>types</code> correctos.</p></div>
           <div class="mini"><h4><span class="badge warn">con avisos</span></h4><p>Cumple lo obligatorio, pero usa tipos o recursos no estándar, declara catálogos incoherentes o redirige a HTTP.</p></div>
           <div class="mini"><h4><span class="badge bad">rechazada</span></h4><p>Responde HTML o login, JSON que no es manifest, campos obligatorios ausentes o 404/403/5xx/timeout.</p></div>
+          <div class="mini"><h4><span class="badge warn">sin contenido</span></h4><p>Responde 200 y el manifest es válido, pero el catálogo devuelve <code>metas: []</code>: no entrega nada.</p></div>
           <div class="mini"><h4><span class="badge muted">bloqueada</span></h4><p>Destino privado o URL con credenciales. El escaneo es opt-in y nunca envía credenciales.</p></div>
           <p class="hint">Normal: 16 rutas · Amplia: hasta 40, en paralelo, 8 s por petición y 70 s de presupuesto total.</p>
         </div>
@@ -424,6 +425,10 @@ details.advanced .advanced-body{padding:0 13px 14px;display:grid;gap:14px}
         <div class="card" style="grid-column:span 1">
           <div class="card-head"><span class="step">B</span><h2>Validación del manifest</h2></div>
           <div class="card-body" id="schecks"></div>
+        </div>
+        <div class="card" id="scontentcard" hidden>
+          <div class="card-head"><span class="step">C</span><h2>¿Da contenido?</h2><span class="spacer"></span><span class="badge muted" id="scontentbadge">—</span></div>
+          <div class="card-body" id="scontent"></div>
         </div>
       </div>
 
@@ -936,6 +941,7 @@ function renderScan() {
     metric(s.no_answer ?? 0, 'sin respuesta', 'warn'),
     metric(s.fastest_ms ? s.fastest_ms + ' ms' : '—', 'respuesta más rápida', 'info')
   );
+  if (s.empty_manifests) summary.append(metric(s.empty_manifests, 'válidos sin contenido', 'warn'));
   box.append(summary);
 
   if (s.probed > 0 && s.valid === 0 && s.rejected === 0 && s.no_answer >= s.probed) {
@@ -1012,6 +1018,40 @@ function renderScan() {
       }
       item.append(kv);
     }
+    if (c.content && c.content.checks && c.content.checks.length) {
+      const cs = c.content.summary || {};
+      const head = document.createElement('div');
+      head.className = 'item-meta';
+      head.style.marginTop = '9px';
+      const label = document.createElement('span');
+      label.textContent = 'Contenido:';
+      label.style.color = 'var(--text-soft)';
+      head.append(label);
+      if (cs.used) {
+        head.append(badge(cs.with_content ? 'da contenido' : 'sin contenido', cs.with_content ? 'ok' : 'bad'));
+      } else {
+        head.append(badge('no se pudo comprobar', 'muted'));
+      }
+      item.append(head);
+      const inner = document.createElement('div');
+      inner.className = 'item-body';
+      for (const ch of c.content.checks) {
+        const line = document.createElement('div');
+        line.style.display = 'flex';
+        line.style.gap = '8px';
+        line.style.flexWrap = 'wrap';
+        line.style.alignItems = 'baseline';
+        const name = document.createElement('span');
+        name.textContent = ch.label + (ch.optional ? ' (opcional)' : '') + ': ';
+        const tone = ch.content ? 'ok' : (ch.verdict === 'vacío' ? 'warn' : ch.optional ? 'muted' : 'bad');
+        line.append(name, badge(ch.verdict, tone));
+        const detail = document.createElement('span');
+        detail.textContent = ' ' + (ch.detail || '');
+        line.append(detail);
+        inner.append(line);
+      }
+      item.append(inner);
+    }
     if ((c.issues || []).length) {
       const ul = document.createElement('ul');
       ul.className = 'item-list';
@@ -1025,6 +1065,67 @@ function renderScan() {
     list.append(item);
   }
   box.append(list);
+}
+
+function renderContent() {
+  const card = $('scontentcard');
+  const box = $('scontent');
+  box.replaceChildren();
+  const candidates = (sreport && sreport.scan && sreport.scan.candidates) || [];
+  const withChecks = candidates.find(c => c.valid && c.content && c.content.checks && c.content.checks.length);
+  if (!withChecks) { card.hidden = true; return; }
+  card.hidden = false;
+  const sm = withChecks.content.summary || {};
+  const tone = !sm.used ? 'muted' : sm.with_content ? 'ok' : 'warn';
+  const badgeEl = $('scontentbadge');
+  badgeEl.className = 'badge ' + tone;
+  badgeEl.textContent = !sm.used ? 'no se pudo comprobar' : sm.with_content ? 'con contenido' : 'sin contenido';
+  const intro = document.createElement('p');
+  intro.className = 'hint';
+  intro.style.margin = '0 0 10px';
+  intro.textContent = 'Un manifest puede responder 200 y no devolver nada. Aquí se consulta el primer catálogo que declara.';
+  box.append(intro);
+  const list = document.createElement('div');
+  list.className = 'list';
+  for (const ch of withChecks.content.checks) {
+    const item = document.createElement('div');
+    item.className = 'item';
+    const head = document.createElement('div');
+    head.className = 'item-head';
+    const title = document.createElement('span');
+    title.className = 'item-title txt';
+    title.textContent = ch.label + (ch.optional ? ' (opcional)' : '');
+    const t = ch.content ? 'ok' : (ch.verdict === 'vacío' ? 'warn' : ch.optional ? 'muted' : 'bad');
+    head.append(title, badge(ch.verdict, t));
+    const meta = document.createElement('div');
+    meta.className = 'item-meta';
+    const url = document.createElement('span');
+    url.className = 'mono';
+    url.style.overflowWrap = 'anywhere';
+    url.textContent = ch.url;
+    meta.append(url);
+    if (ch.http_status) meta.append(badge('HTTP ' + ch.http_status, ch.http_status < 300 ? 'ok' : 'bad'));
+    if (typeof ch.latency_ms === 'number') {
+      const lat = document.createElement('span');
+      lat.className = 'mono';
+      lat.textContent = ch.latency_ms + ' ms';
+      meta.append(lat);
+    }
+    const body = document.createElement('div');
+    body.className = 'item-body';
+    body.textContent = ch.detail || '';
+    item.append(head, meta, body);
+    list.append(item);
+  }
+  box.append(list);
+  if (!sm.with_content && sm.used) {
+    box.append(notice('warn', 'Responde 200 pero no devuelve elementos. El addon puede estar vacío, roto o requerir configuración/búsqueda antes de mostrar catálogo.'));
+  }
+  const note = document.createElement('p');
+  note.className = 'hint';
+  note.style.margin = '10px 0 0';
+  note.textContent = sm.note || '';
+  box.append(note);
 }
 
 function renderEndpoints() {
@@ -1091,6 +1192,7 @@ function renderStremio() {
     metric(s.tried ?? '—', 'rutas probadas', 'info')
   );
   renderScan();
+  renderContent();
   renderEndpoints();
 }
 

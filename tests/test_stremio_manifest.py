@@ -5,8 +5,9 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
-from stremio_manifest import (_decode_content, check_endpoint, clean_extra_routes, ManifestError,
-                              build_candidates, build_report, probe_endpoints, suggest_endpoints,
+from stremio_manifest import (_decode_content, check_endpoint, check_manifest_content,
+                              clean_extra_routes, ManifestError, build_candidates, build_content_checks,
+                              build_report, probe_endpoints, suggest_endpoints,
                               check_manifest_url, default_addon_id, generate_manifest,
                               normalize_target, scan_target, validate_manifest)
 
@@ -384,3 +385,72 @@ class BuildReportTests2(unittest.TestCase):
                                   'valid': False, 'http_status': 404, 'manifest': None, 'issues': []}
             r = build_report('e.com', {}, scan=True, endpoints=True)
         self.assertNotIn('endpoints', r)
+
+
+class ContentProbeTests(unittest.TestCase):
+    def _manifest(self):
+        return {'resources': ['catalog', 'stream'], 'types': ['movie'],
+                'catalogs': [{'type': 'movie', 'id': 'top', 'name': 'Top'}]}
+
+    def test_checks_built(self):
+        checks = build_content_checks('https://a.com/manifest.json', self._manifest())
+        kinds = {c['kind'] for c in checks}
+        self.assertEqual(kinds, {'catalog', 'stream'})
+        self.assertTrue(any(c.get('optional') for c in checks if c['kind'] == 'stream'))
+
+    def test_no_catalog_no_checks(self):
+        self.assertEqual(build_content_checks('https://a.com/manifest.json',
+                                              {'resources': ['meta'], 'types': ['movie'], 'catalogs': []}), [])
+
+    def test_catalog_with_items(self):
+        with patch('stremio_manifest.validate_probe_url'), patch('stremio_manifest.build_opener') as op:
+            op.return_value.open.return_value = Response(b'{"metas":[{"id":"tt1","name":"Pelicula"}]}')
+            out = check_manifest_content('https://a.com/manifest.json', {'resources': ['catalog'],
+                                                                        'types': ['movie'],
+                                                                        'catalogs': [{'type': 'movie', 'id': 'top', 'name': 'T'}]})
+        catalog = out['checks'][0]
+        self.assertTrue(catalog['content'])
+        self.assertEqual(catalog['verdict'], 'con contenido')
+        self.assertIn('Pelicula', catalog['detail'])
+        self.assertEqual(out['summary']['with_content'], 1)
+
+    def test_catalog_empty_is_reported(self):
+        with patch('stremio_manifest.validate_probe_url'), patch('stremio_manifest.build_opener') as op:
+            op.return_value.open.return_value = Response(b'{"metas":[]}')
+            out = check_manifest_content('https://a.com/manifest.json', {'resources': ['catalog'],
+                                                                        'types': ['movie'],
+                                                                        'catalogs': [{'type': 'movie', 'id': 'top', 'name': 'T'}]})
+        catalog = out['checks'][0]
+        self.assertFalse(catalog['content'])
+        self.assertEqual(catalog['verdict'], 'vacío')
+        self.assertEqual(out['summary']['with_content'], 0)
+        self.assertTrue(out['summary']['used'])
+
+    def test_catalog_wrong_shape(self):
+        with patch('stremio_manifest.validate_probe_url'), patch('stremio_manifest.build_opener') as op:
+            op.return_value.open.return_value = Response(b'{"data":[]}')
+            out = check_manifest_content('https://a.com/manifest.json', {'resources': ['catalog'],
+                                                                        'types': ['movie'],
+                                                                        'catalogs': [{'type': 'movie', 'id': 'top', 'name': 'T'}]})
+        self.assertEqual(out['checks'][0]['verdict'], 'sin contenido')
+
+    def test_scan_marks_empty_manifest(self):
+        manifest = dict(GOOD)
+        with patch('stremio_manifest.check_manifest_url') as check, \
+                patch('stremio_manifest.check_manifest_content') as content:
+            check.return_value = {'url': 'https://e.com/manifest.json', 'valid': True, 'verdict': 'válida',
+                                  'http_status': 200, 'manifest_obj': manifest, 'issues': []}
+            content.return_value = {'checks': [], 'summary': {'used': True, 'with_content': 0,
+                                                              'high_confidence': True, 'note': 'n'}}
+            scan = scan_target('e.com')
+        self.assertEqual(scan['summary']['empty_manifests'], 16)
+        content.assert_called()
+
+    def test_content_failure_does_not_break_scan(self):
+        with patch('stremio_manifest.check_manifest_url') as check, \
+                patch('stremio_manifest.check_manifest_content', side_effect=OSError('boom')):
+            check.return_value = {'url': 'https://e.com/manifest.json', 'valid': True, 'verdict': 'válida',
+                                  'http_status': 200, 'manifest_obj': GOOD, 'issues': []}
+            scan = scan_target('e.com')
+        self.assertEqual(scan['summary']['valid'], 16)
+        self.assertFalse(scan['candidates'][0]['content']['summary']['used'])
