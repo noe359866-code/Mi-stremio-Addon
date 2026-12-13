@@ -1,4 +1,5 @@
 import json
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -22,6 +23,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
+        if self.path == '/healthz':
+            return self.reply(200, b'{"ok":true}', 'application/json; charset=utf-8')
         if self.path not in ('/', '/index.html'):
             return self.reply(404, b'Not found', 'text/plain')
         self.reply(200, (ROOT / 'index.html').read_bytes(), 'text/html; charset=utf-8')
@@ -75,7 +78,7 @@ class Handler(BaseHTTPRequestHandler):
         if not STREMIO_LOCK.acquire(blocking=False):
             return self.reply(429, json.dumps({'error': 'Hay otro escaneo de manifest en curso. Intenta de nuevo.'}).encode())
         try:
-            self.connection.settimeout(60)
+            self.connection.settimeout(120)
             payload = json.loads(self._read_body(16 * 1024).decode('utf-8'))
             if not isinstance(payload, dict) or not isinstance(payload.get('domain'), str):
                 raise ValueError('Envía {"domain": "ejemplo.com"} para generar y escanear el manifest.')
@@ -96,7 +99,7 @@ class Handler(BaseHTTPRequestHandler):
         if not STREMIO_LOCK.acquire(blocking=False):
             return self.reply(429, json.dumps({'error': 'Hay otro escaneo de manifest en curso. Intenta de nuevo.'}).encode())
         try:
-            self.connection.settimeout(60)
+            self.connection.settimeout(120)
             payload = json.loads(self._read_body(16 * 1024).decode('utf-8'))
             if not isinstance(payload, dict) or not isinstance(payload.get('domain'), str):
                 raise ValueError('Envía {"domain": "ejemplo.com"} para escanear el manifest.')
@@ -124,6 +127,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._stremio_scan()
         return self.reply(404, b'{}')
 
+def main():
+    # Railway (and most PaaS) inject the port through $PORT; bind 0.0.0.0 for the proxy.
+    try:
+        port = int(os.environ.get('PORT', '3000'))
+    except ValueError:
+        port = 3000
+    server = ThreadingHTTPServer(('0.0.0.0', port), Handler)
+    server.daemon_threads = True
+    print('APK Lens disponible en el puerto %d' % port, flush=True)
+    server.serve_forever()
+
+
 if __name__ == '__main__':
-    print('APK Lens disponible en el puerto 3000', flush=True)
-    ThreadingHTTPServer(('0.0.0.0', 3000), Handler).serve_forever()
+    main()

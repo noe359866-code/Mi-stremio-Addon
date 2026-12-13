@@ -1,10 +1,11 @@
+import gzip
 import io
 import json
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
-from stremio_manifest import (ManifestError, build_candidates, build_report,
+from stremio_manifest import (_decode_content, ManifestError, build_candidates, build_report,
                               check_manifest_url, default_addon_id, generate_manifest,
                               normalize_target, scan_target, validate_manifest)
 
@@ -146,7 +147,34 @@ class GenerateTests(unittest.TestCase):
                 generate_manifest(target, bad)
 
 
+class DecodeTests(unittest.TestCase):
+    def test_gzip(self):
+        body = gzip.compress(json.dumps(GOOD).encode())
+        self.assertIn(b'"id"', _decode_content(body, 'gzip'))
+
+    def test_identity_and_garbage(self):
+        self.assertEqual(_decode_content(b'{"a":1}', ''), b'{"a":1}')
+        self.assertEqual(_decode_content(b'no-gzip', 'gzip'), b'no-gzip')
+
+
 class CheckUrlTests(unittest.TestCase):
+    @patch('stremio_manifest.validate_probe_url')
+    @patch('stremio_manifest.build_opener')
+    def test_bom_and_charset(self, opener, _validate):
+        body = b'\xef\xbb\xbf' + json.dumps(GOOD).encode()
+        opener.return_value.open.return_value = Response(body, 'application/json; charset=utf-8')
+        r = check_manifest_url('https://ejemplo.com/manifest.json')
+        self.assertTrue(r['valid'])
+
+    @patch('stremio_manifest.validate_probe_url')
+    @patch('stremio_manifest.build_opener')
+    def test_gzip_response(self, opener, _validate):
+        response = Response(gzip.compress(json.dumps(GOOD).encode()))
+        response.headers['Content-Encoding'] = 'gzip'
+        opener.return_value.open.return_value = response
+        r = check_manifest_url('https://ejemplo.com/manifest.json')
+        self.assertTrue(r['valid'])
+
     @patch('stremio_manifest.validate_probe_url')
     @patch('stremio_manifest.build_opener')
     def test_valid_remote(self, opener, _validate):

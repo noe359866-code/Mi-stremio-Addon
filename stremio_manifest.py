@@ -19,20 +19,24 @@ Reglas de red, iguales que en ``api_probe``:
 Un 200 no demuestra que el addon funcione: el escaneo es de disponibilidad y
 forma del manifest, no una auditoría del protocolo ni una autorización de uso.
 """
+import gzip
 import json
 import re
 import time
-from urllib.parse import quote, urljoin, urlsplit
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import quote, urlsplit
 from urllib.request import Request, build_opener
 from urllib.error import HTTPError, URLError
 
 from api_probe import ProbeError, _ProbeRedirects, validate_probe_url
 
 MAX_CANDIDATES = 10
-PER_TIMEOUT = 6
-TOTAL_BUDGET = 30
-MAX_BODY = 128 * 1024
-UA = 'APK-Lens-StremioManifest/1.0'
+PARALLEL = 5
+PER_TIMEOUT = 8
+TOTAL_BUDGET = 40
+MAX_BODY = 256 * 1024
+UA = 'APK-Lens-StremioManifest/1.1'
 
 RESOURCES = ('catalog', 'meta', 'stream', 'subtitles', 'addon_catalog')
 TYPES = ('movie', 'series', 'channel', 'tv')
@@ -228,9 +232,31 @@ def _manifest_summary(data):
 # Sondeo de una URL
 # --------------------------------------------------------------------------
 
+def _decode_content(body, encoding):
+    """Descomprime gzip/deflate con límite; devuelve el cuerpo como UTF-8-ish bytes."""
+    encoding = (encoding or '').lower().strip()
+    if not body or encoding in ('', 'identity'):
+        return body
+    try:
+        if encoding in ('gzip', 'x-gzip'):
+            body = gzip.decompress(body[:MAX_BODY])
+        elif encoding == 'deflate':
+            try:
+                body = zlib.decompress(body)
+            except zlib.error:
+                body = zlib.decompress(body, -zlib.MAX_WBITS)
+    except (OSError, EOFError, zlib.error):
+        return body
+    return body[:MAX_BODY]
+
+
 def _fetch(url):
-    request = Request(url, headers={'User-Agent': UA, 'Accept': 'application/json, */*',
-                                    'Accept-Encoding': 'identity'})
+    request = Request(url, headers={
+        'User-Agent': UA,
+        'Accept': 'application/json, */*;q=0.8',
+        'Accept-Encoding': 'gzip, deflate',
+        'Connection': 'close',
+    })
     opener = build_opener(_ProbeRedirects())
     with opener.open(request, timeout=PER_TIMEOUT) as response:
         status = getattr(response, 'status', None) or response.getcode()
@@ -243,7 +269,8 @@ def _fetch(url):
                 break
             chunks.append(chunk)
             total += len(chunk)
-        return status, content_type, b''.join(chunks)
+        body = _decode_content(b''.join(chunks), response.headers.get('Content-Encoding', ''))
+        return status, content_type, body
 
 
 def _base_result(url):
@@ -283,16 +310,17 @@ def check_manifest_url(url):
         result['detail'] = 'el servidor no devolvió el manifest (HTTP %s).' % status
         return result
 
-    stripped = body.lstrip()
+    head = body[:4096].lstrip(b'\xef\xbb\xbf \t\r\n')
+    stripped = body.lstrip(b'\xef\xbb\xbf \t\r\n')
     looks_json = 'json' in content_type.lower() or stripped.startswith((b'{', b'['))
     if not looks_json:
         result['verdict'] = 'no es un manifest'
-        result['detail'] = ('responde HTML (posible página web o login)' if b'<html' in body[:4096].lower()
+        result['detail'] = ('responde HTML (posible página web o login)' if b'<html' in head.lower()
                             or 'html' in content_type.lower()
                             else 'contenido no JSON (%s)' % (content_type or 'sin tipo'))
         return result
     try:
-        data = json.loads(body.decode('utf-8', 'replace'))
+        data = json.loads(stripped.decode('utf-8', 'replace'), strict=False)
     except ValueError:
         result['verdict'] = 'no es un manifest'
         result['detail'] = 'el cuerpo dice ser JSON pero no se puede leer.'
@@ -317,33 +345,38 @@ def check_manifest_url(url):
     return result
 
 
+def _scan_one(url, deadline):
+    if time.monotonic() > deadline:
+        skipped = _base_result(url)
+        skipped.update(verdict='omitida', detail='presupuesto de tiempo agotado')
+        return skipped
+    return check_manifest_url(url)
+
+
 def scan_target(raw, deadline_seconds=TOTAL_BUDGET):
-    """Escanea las rutas candidatas del dominio dentro de un presupuesto de tiempo."""
+    """Escanea las rutas candidatas en paralelo dentro de un presupuesto de tiempo."""
     target = normalize_target(raw)
     candidates = build_candidates(target)
     deadline = time.monotonic() + max(5, deadline_seconds)
-    results = []
-    for url in candidates:
-        if time.monotonic() > deadline:
-            skipped = _base_result(url)
-            skipped.update(verdict='omitida', detail='presupuesto de tiempo agotado')
-            results.append(skipped)
-            continue
-        results.append(check_manifest_url(url))
+    workers = max(1, min(PARALLEL, len(candidates)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(lambda url: _scan_one(url, deadline), candidates))
     valid = [r for r in results if r['valid']]
     rejected = [r for r in results if r['verdict'] in ('no es un manifest', 'rechazada')]
     no_answer = [r for r in results if r['verdict'] in ('sin respuesta', 'omitida')]
     blocked = [r for r in results if r['verdict'] == 'bloqueada']
     install_url = valid[0]['url'] if valid else manifest_url_for(target)
     summary = {
-        'probed': len(results),
+        'probed': len(results) - len(blocked),
+        'tried': len(results),
         'valid': len(valid),
         'rejected': len(rejected),
         'no_answer': len(no_answer),
         'blocked': len(blocked),
-        'note': ('Escaneo de disponibilidad de hasta %d rutas; no se envían credenciales. '
-                 'Que una URL responda no confirma que el addon funcione en Stremio ni '
-                 'autoriza su uso.' % MAX_CANDIDATES),
+        'note': ('Escaneo en paralelo de hasta %d rutas (timeout %ds, presupuesto %ds); '
+                 'no se envían credenciales. Que una URL responda no confirma que el addon '
+                 'funcione en Stremio ni autoriza su uso.'
+                 % (MAX_CANDIDATES, PER_TIMEOUT, TOTAL_BUDGET)),
     }
     return {'target': target, 'candidates': results, 'summary': summary, 'install': install_links(install_url)}
 

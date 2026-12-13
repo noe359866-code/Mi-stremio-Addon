@@ -33,6 +33,44 @@ Solo para apps propias o con autorización. Los hallazgos no confirman APIs acti
 
 Servidor de desarrollo sin autenticación: no lo expongas a Internet como servicio público. Para producción añade autenticación, TLS, límites de carga en un proxy y aislamiento con cuotas de CPU y memoria. Los APK se envían al servidor, no se analizan en el navegador.
 
+## Desplegar en Railway
+
+El servidor funciona tal cual en Railway (o en cualquier PaaS que inyecte
+`$PORT`):
+
+1. **Sube la rama a GitHub.** Railway despliega desde un repositorio; esta rama ya
+   está publicada como `arena/d134db3b-mi-stremio-addon`.
+2. **New Project → Deploy from GitHub repo →** elige `noe359866-code/Mi-stremio-Addon`
+   y la rama que quieras desplegar.
+3. No hay variables obligatorias. Railway inyecta `PORT` y el servidor lo usa;
+   también puede leer el `Procfile` (`web: python server.py`) o el
+   `railway.json` incluido (comando de inicio y healthcheck `/healthz`).
+4. En **Settings → Networking → Generate Domain** obtienes la URL pública.
+   Comprueba `https://tu-proyecto.up.railway.app/healthz` → `{"ok":true}`.
+5. En la web, pestaña **Manifest Stremio**, pega tu dominio y lanza el escaneo:
+   ya tendrá salida a Internet y verás las rutas **válidas** y **rechazadas** de
+   verdad. La app no guarda nada en disco, así que no necesitas volumen.
+
+Detalles que importan en producción:
+
+- **`$PORT`**: `server.py` escucha en `0.0.0.0:$PORT` (por defecto 3000 en local)
+  y activa `daemon_threads` para no colgar el contenedor al reiniciar.
+- **Healthcheck**: `GET /healthz` responde `{"ok":true}` sin tocar red.
+- **Escaneo**: hasta 10 rutas en paralelo (5 hilos), 8 s por petición y 40 s de
+  presupuesto total. `POST /api/stremio/scan` usará la red del contenedor.
+- **Un escaneo a la vez** por proceso (`429` si llega otro). Para más tráfico,
+  sube réplicas o añade una cola; el servidor es de un solo proceso.
+- **SSRF**: se bloquean IP privadas/reservadas. En Railway el contenedor puede
+  resolver servicios internos, así que esa validación (y no exponer el servicio
+  públicamente sin autenticación) sigue siendo necesaria.
+- **Logs**: el servidor registra métodos y rutas, no cuerpos ni credenciales. Aun
+  así, revisa los logs de Railway antes de hacerlos públicos.
+- **TLS**: Railway termina HTTPS; deja que lo haga el proxy y no lo desactives.
+
+Con el CLI de Railway también sirve `railway up` desde la raíz del repo. Si
+prefieres un `Dockerfile`, basta con `FROM python:3.11-slim`, copiar el proyecto y
+`CMD ["python", "server.py"]`; no hay dependencias que instalar.
+
 ## Analizar desde GitHub Actions
 
 1. Publica estos cambios en GitHub. El workflow manual debe existir en la rama predeterminada para aparecer en **Actions**. Después podrás seleccionar otra rama al ejecutarlo.
