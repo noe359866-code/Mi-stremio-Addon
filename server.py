@@ -151,7 +151,7 @@ class Handler(BaseHTTPRequestHandler):
             extra_routes = payload.get('routes')
             mode = payload.get('mode') if payload.get('mode') in ('auto', 'wide') else 'auto'
             data = build_report(payload['domain'], options,
-                                scan=payload.get('scan') is not False,
+                                scan=payload.get('scan') is True,
                                 extra_routes=extra_routes,
                                 endpoints=payload.get('endpoints') is True,
                                 mode=mode)

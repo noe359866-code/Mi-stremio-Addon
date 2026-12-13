@@ -454,3 +454,59 @@ class ContentProbeTests(unittest.TestCase):
             scan = scan_target('e.com')
         self.assertEqual(scan['summary']['valid'], 16)
         self.assertFalse(scan['candidates'][0]['content']['summary']['used'])
+
+
+class LinkInputTests(unittest.TestCase):
+    def test_any_tld(self):
+        for raw, host in (('mi-addon.beapup', 'mi-addon.beapup'),
+                          ('https://pelis.cc', 'pelis.cc'),
+                          ('addon.xyz/stremio', 'addon.xyz'),
+                          ('sub.dominio.travel/manifest.json', 'sub.dominio.travel')):
+            t = normalize_target(raw)
+            self.assertEqual(t['host'], host)
+
+    def test_stremio_scheme(self):
+        t = normalize_target('stremio://a.xyz/manifest.json')
+        self.assertEqual(t['url'], 'https://a.xyz/manifest.json')
+        self.assertTrue(t['is_manifest'])
+
+    def test_web_stremio_install_link(self):
+        raw = 'https://web.stremio.com/#/addons?addon=https%3A%2F%2Fx.cc%2Fmanifest.json'
+        self.assertEqual(normalize_target(raw)['url'], 'https://x.cc/manifest.json')
+
+    def test_noise_trimmed(self):
+        self.assertEqual(normalize_target('`mi-addon.beapup`')['host'], 'mi-addon.beapup')
+        self.assertEqual(normalize_target('  https://a.co/  ')['host'], 'a.co')
+        with self.assertRaises(ManifestError):
+            normalize_target('https://a.co algo mas')
+
+    def test_generate_never_scans_by_default(self):
+        with patch('stremio_manifest.scan_target') as scan:
+            r = build_report('mi-addon.beapup')
+        scan.assert_not_called()
+        self.assertEqual(r['scan']['candidates'], [])
+        self.assertEqual(r['scan']['summary']['probed'], 0)
+        self.assertIn('Escanear', r['scan']['summary']['note'])
+
+    def test_generate_scans_only_on_request(self):
+        with patch('stremio_manifest.scan_target') as scan:
+            scan.return_value = {'candidates': [], 'summary': {'probed': 0},
+                                 'install': {}}
+            build_report('mi-addon.beapup', scan=True)
+        scan.assert_called_once()
+
+
+class DnsTests(unittest.TestCase):
+    def test_unresolvable_domain_is_not_blocked(self):
+        from api_probe import ResolveError
+        with patch('stremio_manifest.validate_probe_url', side_effect=ResolveError('No se pudo resolver el host.')):
+            r = check_manifest_url('https://mi-addon.beapup/manifest.json')
+        self.assertEqual(r['verdict'], 'sin respuesta')
+        self.assertIn('no resuelve', r['detail'])
+
+    def test_private_target_still_blocked(self):
+        from api_probe import ProbeError
+        with patch('stremio_manifest.validate_probe_url',
+                   side_effect=ProbeError('Destino interno o privado: no se verifica (protección SSRF).')):
+            r = check_manifest_url('https://interno.empresa/manifest.json')
+        self.assertEqual(r['verdict'], 'bloqueada')
