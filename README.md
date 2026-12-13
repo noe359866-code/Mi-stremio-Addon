@@ -38,18 +38,49 @@ Servidor de desarrollo sin autenticación: no lo expongas a Internet como servic
 El servidor funciona tal cual en Railway (o en cualquier PaaS que inyecte
 `$PORT`):
 
-1. **Sube la rama a GitHub.** Railway despliega desde un repositorio; esta rama ya
-   está publicada como `arena/d134db3b-mi-stremio-addon`.
-2. **New Project → Deploy from GitHub repo →** elige `noe359866-code/Mi-stremio-Addon`
-   y la rama que quieras desplegar.
-3. No hay variables obligatorias. Railway inyecta `PORT` y el servidor lo usa;
-   también puede leer el `Procfile` (`web: python server.py`) o el
-   `railway.json` incluido (comando de inicio y healthcheck `/healthz`).
+1. **Sube la rama a GitHub** (ya está en `main`).
+2. **New Project → Deploy from GitHub repo →** elige `noe359866-code/Mi-stremio-Addon`.
+3. No hay variables obligatorias. El `railway.json` usa el **Dockerfile**
+   (Python 3.11, usuario sin privilegios, `CMD python server.py`), que es
+   determinista. Alternativa sin Docker: en **Settings → Build**, cambia el
+   builder a *Nixpacks*; el `Procfile` (`web: python server.py`) sigue valiendo.
 4. En **Settings → Networking → Generate Domain** obtienes la URL pública.
-   Comprueba `https://tu-proyecto.up.railway.app/healthz` → `{"ok":true}`.
-5. En la web, pestaña **Manifest Stremio**, pega tu dominio y lanza el escaneo:
-   ya tendrá salida a Internet y verás las rutas **válidas** y **rechazadas** de
-   verdad. La app no guarda nada en disco, así que no necesitas volumen.
+   Comprueba `https://tu-proyecto.up.railway.app/healthz`:
+   `{"ok": true, "app": "apk-lens", "port": …, "public_dir": true}`.
+5. En la web, pestaña **Manifest Stremio**, pega tu dominio y lanza el escaneo.
+
+### Si ves 502 Bad Gateway
+
+Un 502 en Railway significa que el proxy no encuentra nada escuchando: el
+contenedor no arrancó o escucha en otro sitio. Revisa en este orden:
+
+1. **Deployments → View logs.** El arranque imprime una línea como
+   `APK Lens arrancando · puerto=8080 · PORT='8080' · public=True` y luego
+   `APK Lens escuchando en 0.0.0.0:8080`. Si no aparecen, el build o el comando
+   de inicio fallan (build de Nixpacks sin Python, `pip` instalando algo que
+   rompe, etc.).
+   - `ERROR: no se pudo escuchar en 0.0.0.0:…` → otro proceso ocupa el puerto o
+     hay un comando de inicio que no es `python server.py`.
+   - `AVISO: falta public/index.html` → la imagen no copió `public/`.
+2. **Settings → Deploy → Start Command** debe estar **vacío** (lo define el
+   Dockerfile) o ser `python server.py`. Si pusiste algo como
+   `python cli.py …` o `npm start`, cámbialo.
+3. **Variables → `PORT`**: no la fijes manualmente; Railway la inyecta. Si la
+   creaste con un valor fijo y el proxy espera otro, aparece el 502. Bórrala.
+4. Si el healthcheck nunca pasa, prueba temporalmente **Settings → Healthcheck
+   Path** vacío para descartar que el chequeo sea el problema, y vuelve a
+   ponerlo después.
+5. **Redeploy** tras cambiar build/builder (`Cmd/Ctrl+Shift+R` en el panel o
+   *Redeploy*).
+6. Comprueba la URL completa: `https://…/healthz`, no `/health`; y que el
+   proyecto esté en la región/estado *Active*.
+
+El servidor también valida el arranque localmente:
+
+```sh
+PORT=8080 python server.py      # debe imprimir las dos líneas y escuchar
+curl -s localhost:8080/healthz  # {"ok": true, …}
+```
 
 Detalles que importan en producción:
 
