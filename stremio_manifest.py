@@ -1,0 +1,492 @@
+"""Generador y escáner de manifiestos de addon de Stremio.
+
+Dos funciones, sin dependencias externas:
+
+  * ``generate_manifest()`` construye un ``manifest.json`` de Stremio para un
+    addon que se alojará en un dominio concreto (id, versión, recursos, tipos,
+    catálogos, prefijos de id, behaviorHints…).
+  * ``scan_target()`` pega un dominio (o una URL de manifest) y sondea las rutas
+    habituales (``/manifest.json``, ``/stremio/manifest.json``…) para decir
+    cuáles responden como manifest **válido** y cuáles son **rechazadas**.
+
+Reglas de red, iguales que en ``api_probe``:
+  * Solo se ejecuta cuando el usuario lo pide (botón de la web).
+  * Protección SSRF: se bloquean destinos privados/reservados y URLs con
+    usuario/contraseña.
+  * Acotado: máximo de URLs, timeout por petición, presupuesto total y tamaño
+    de respuesta. Nunca se sigue a otros esquemas ni se desactiva TLS.
+
+Un 200 no demuestra que el addon funcione: el escaneo es de disponibilidad y
+forma del manifest, no una auditoría del protocolo ni una autorización de uso.
+"""
+import json
+import re
+import time
+from urllib.parse import quote, urljoin, urlsplit
+from urllib.request import Request, build_opener
+from urllib.error import HTTPError, URLError
+
+from api_probe import ProbeError, _ProbeRedirects, validate_probe_url
+
+MAX_CANDIDATES = 10
+PER_TIMEOUT = 6
+TOTAL_BUDGET = 30
+MAX_BODY = 128 * 1024
+UA = 'APK-Lens-StremioManifest/1.0'
+
+RESOURCES = ('catalog', 'meta', 'stream', 'subtitles', 'addon_catalog')
+TYPES = ('movie', 'series', 'channel', 'tv')
+CATALOG_ID_RE = re.compile(r'^[A-Za-z0-9_.:-]{1,64}$')
+ID_RE = re.compile(r'^[A-Za-z0-9_.:-]{1,120}$')
+VERSION_RE = re.compile(r'^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$')
+HOST_RE = re.compile(r'^(?=.{1,253}$)(?!-)[a-z0-9-]{1,63}(?:\.(?!-)[a-z0-9-]{1,63})*$')
+
+
+class ManifestError(ValueError):
+    """Entrada del usuario no válida (dominio, opciones, etc.)."""
+
+
+# --------------------------------------------------------------------------
+# Normalización del dominio
+# --------------------------------------------------------------------------
+
+def normalize_target(raw):
+    """Acepta ``ejemplo.com``, ``https://ejemplo.com/`` o una URL de manifest."""
+    text = (raw or '').strip()
+    if not text:
+        raise ManifestError('Escribe un dominio o una URL, por ejemplo ejemplo.com')
+    if len(text) > 500:
+        raise ManifestError('El dominio o la URL es demasiado largo.')
+    if any(ch.isspace() or ord(ch) < 32 for ch in text):
+        raise ManifestError('El dominio contiene espacios o caracteres de control.')
+    if '://' not in text:
+        text = 'https://' + text
+    parts = urlsplit(text)
+    if parts.scheme not in ('http', 'https'):
+        raise ManifestError('Solo se admiten dominios http o https.')
+    if parts.username or parts.password:
+        raise ManifestError('No incluyas usuario ni contraseña en la URL.')
+    host = (parts.hostname or '').lower().strip('.')
+    if not host or not HOST_RE.match(host):
+        raise ManifestError('El dominio no tiene un formato válido (sin rutas raras ni caracteres especiales).')
+    try:
+        port = parts.port
+    except ValueError:
+        raise ManifestError('El puerto de la URL no es válido.')
+    netloc = host if port is None else '%s:%d' % (host, port)
+    path = (parts.path or '').rstrip('/')
+    if path and not re.match(r'^[A-Za-z0-9._~%!$&()*+,;=:@/-]{1,200}$', path):
+        raise ManifestError('La ruta de la URL contiene caracteres no admitidos.')
+    is_manifest = path.lower().endswith('.json')
+    base = '%s://%s%s' % (parts.scheme, netloc, path)
+    return {'input': raw.strip(), 'scheme': parts.scheme, 'host': host,
+            'netloc': netloc, 'path': path, 'url': base, 'is_manifest': is_manifest}
+
+
+def manifest_url_for(target):
+    """URL del manifest para un destino: la dada si ya es un .json."""
+    return target['url'] if target['is_manifest'] else target['url'] + '/manifest.json'
+
+
+# --------------------------------------------------------------------------
+# Rutas candidatas
+# --------------------------------------------------------------------------
+
+def build_candidates(target):
+    """URLs de manifest a sondear, acotadas y sin duplicados."""
+    if target['is_manifest']:
+        return [target['url']]
+    scheme, netloc, path = target['scheme'], target['netloc'], target['path']
+    urls = []
+    suffixes = ('/manifest.json',) if path else (
+        '/manifest.json', '/stremio/manifest.json', '/addon/manifest.json', '/api/manifest.json')
+    for suffix in suffixes:
+        urls.append('%s://%s%s%s' % (scheme, netloc, path, suffix))
+    host = target['host']
+    if not path and not host.startswith('www.') and '.' in host:
+        for suffix in ('/manifest.json', '/stremio/manifest.json'):
+            urls.append('https://www.%s%s' % (host, suffix))
+    if scheme == 'https':
+        urls.append('http://%s%s/manifest.json' % (netloc, path))
+    seen, unique = set(), []
+    for url in urls:
+        if url not in seen:
+            seen.add(url)
+            unique.append(url)
+    return unique[:MAX_CANDIDATES]
+
+
+# --------------------------------------------------------------------------
+# Validación de un manifest
+# --------------------------------------------------------------------------
+
+def _resource_name(item):
+    if isinstance(item, str):
+        return item
+    if isinstance(item, dict) and isinstance(item.get('name'), str):
+        return item['name']
+    return None
+
+
+def validate_manifest(data):
+    """Comprueba la forma de un manifest. Devuelve checks, issues y veredicto."""
+    checks, issues = [], []
+
+    def check(name, ok, detail='', hard=True):
+        checks.append({'name': name, 'ok': bool(ok), 'detail': detail, 'required': hard})
+        return ok
+
+    if not check('Objeto JSON', isinstance(data, dict), 'el manifest debe ser un objeto JSON'):
+        return {'valid': False, 'checks': checks, 'issues': issues}
+
+    addon_id = data.get('id')
+    ok_id = isinstance(addon_id, str) and bool(ID_RE.match(addon_id))
+    check('id', ok_id, 'texto sin espacios, p. ej. com.ejemplo.addon')
+    if not ok_id and isinstance(addon_id, str) and addon_id:
+        issues.append('El id contiene espacios o caracteres no habituales.')
+
+    version = data.get('version')
+    ok_version = isinstance(version, str) and bool(VERSION_RE.match(version))
+    check('version', ok_version, 'formato semántico, p. ej. 1.0.0')
+
+    name = data.get('name')
+    check('name', isinstance(name, str) and bool(name.strip()), 'nombre visible del addon')
+
+    resources = data.get('resources')
+    ok_res = isinstance(resources, list) and bool(resources) and all(_resource_name(r) for r in resources)
+    check('resources', ok_res, 'lista no vacía de "catalog", "meta", "stream", "subtitles"…')
+    if ok_res:
+        unknown = sorted({_resource_name(r) for r in resources} - set(RESOURCES))
+        if unknown:
+            issues.append('Recursos no estándar: ' + ', '.join(unknown) + '. Stremio puede rechazarlos.')
+
+    types = data.get('types')
+    ok_types = isinstance(types, list) and bool(types) and all(isinstance(t, str) for t in types)
+    check('types', ok_types, 'lista no vacía de "movie", "series", "channel" o "tv"')
+    if ok_types:
+        unknown = sorted(set(types) - set(TYPES))
+        if unknown:
+            issues.append('Tipos no estándar: ' + ', '.join(unknown) + '. Usa movie, series, channel o tv.')
+
+    catalogs = data.get('catalogs')
+    ok_catalogs = isinstance(catalogs, list)
+    has_catalog_resource = bool(ok_res and 'catalog' in {_resource_name(r) for r in resources or []})
+    check('catalogs', ok_catalogs, 'lista (puede estar vacía si no hay recurso catalog)', hard=has_catalog_resource)
+    if ok_catalogs and catalogs and not has_catalog_resource:
+        issues.append('Hay catálogos pero el recurso catalog no está declarado.')
+    if ok_catalogs:
+        for index, catalog in enumerate(catalogs[:20]):
+            label = 'catálogo #%d' % (index + 1)
+            if not isinstance(catalog, dict):
+                issues.append(label + ': debe ser un objeto.')
+                continue
+            if not isinstance(catalog.get('id'), str) or not CATALOG_ID_RE.match(catalog.get('id', '')):
+                issues.append(label + ': falta un "id" válido.')
+            if not isinstance(catalog.get('name'), str) or not catalog.get('name', '').strip():
+                issues.append(label + ': falta "name".')
+            if ok_types and catalog.get('type') not in (types or []):
+                issues.append(label + ': su "type" no está en types.')
+        if has_catalog_resource and not catalogs:
+            issues.append('Declaras el recurso catalog pero no hay catálogos.')
+
+    prefixes = data.get('idPrefixes')
+    ok_prefixes = prefixes is None or (isinstance(prefixes, list) and all(isinstance(p, str) for p in prefixes))
+    check('idPrefixes', ok_prefixes, 'opcional: lista de prefijos, p. ej. ["tt"]', hard=False)
+
+    for field in ('logo', 'background'):
+        value = data.get(field)
+        if value is None:
+            continue
+        absolute = isinstance(value, str) and urlsplit(value).scheme in ('http', 'https') and bool(urlsplit(value).hostname)
+        check(field, absolute, 'opcional: URL absoluta http(s)', hard=False)
+        if not absolute:
+            issues.append('%s debe ser una URL absoluta http(s).' % field)
+
+    hard_ok = all(c['ok'] for c in checks if c['required'])
+    valid = hard_ok
+    return {'valid': valid, 'checks': checks, 'issues': issues}
+
+
+def _manifest_summary(data):
+    """Campos reconocibles de un manifest remoto; nunca el cuerpo completo."""
+    def clean(value, limit=120):
+        return value if isinstance(value, str) else ('' if value is None else str(value))
+
+    resources = [r for r in (_resource_name(x) for x in data.get('resources') or []) if r]
+    catalogs = data.get('catalogs') if isinstance(data.get('catalogs'), list) else []
+    return {
+        'id': clean(data.get('id')),
+        'name': clean(data.get('name')),
+        'version': clean(data.get('version')),
+        'types': [t for t in data.get('types') or [] if isinstance(t, str)][:8],
+        'resources': resources[:8],
+        'catalogs': len(catalogs),
+    }
+
+
+# --------------------------------------------------------------------------
+# Sondeo de una URL
+# --------------------------------------------------------------------------
+
+def _fetch(url):
+    request = Request(url, headers={'User-Agent': UA, 'Accept': 'application/json, */*',
+                                    'Accept-Encoding': 'identity'})
+    opener = build_opener(_ProbeRedirects())
+    with opener.open(request, timeout=PER_TIMEOUT) as response:
+        status = getattr(response, 'status', None) or response.getcode()
+        content_type = response.headers.get('Content-Type', '') or ''
+        chunks, total = [], 0
+        reader = getattr(response, 'read1', response.read)
+        while total < MAX_BODY:
+            chunk = reader(min(65536, MAX_BODY - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        return status, content_type, b''.join(chunks)
+
+
+def _base_result(url):
+    return {'url': url, 'verdict': 'sin respuesta', 'http_status': None,
+            'content_type': '', 'detail': '', 'valid': False, 'manifest': None, 'issues': []}
+
+
+def check_manifest_url(url):
+    """Sondea una URL y clasifica si responde como manifest de Stremio."""
+    result = _base_result(url)
+    if '[oculto]' in url:
+        result.update(verdict='bloqueada', detail='Ruta redactada; no se puede sondear.')
+        return result
+    try:
+        validate_probe_url(url)
+    except ProbeError as exc:
+        result.update(verdict='bloqueada', detail=str(exc))
+        return result
+    try:
+        status, content_type, body = _fetch(url)
+    except HTTPError as exc:
+        result['http_status'] = exc.code
+        result['detail'] = {401: 'requiere autenticación', 403: 'acceso denegado',
+                            404: 'no existe', 410: 'eliminado',
+                            429: 'limitado (rate limit)'}.get(exc.code, 'error HTTP del servidor')
+        return result
+    except (URLError, TimeoutError, OSError):
+        result['detail'] = 'timeout, DNS o TLS; no se desactiva la verificación HTTPS.'
+        return result
+    except ValueError:
+        result['detail'] = 'respuesta o URL con formato no válido.'
+        return result
+
+    result['http_status'] = status
+    result['content_type'] = content_type
+    if not 200 <= status < 300:
+        result['detail'] = 'el servidor no devolvió el manifest (HTTP %s).' % status
+        return result
+
+    stripped = body.lstrip()
+    looks_json = 'json' in content_type.lower() or stripped.startswith((b'{', b'['))
+    if not looks_json:
+        result['verdict'] = 'no es un manifest'
+        result['detail'] = ('responde HTML (posible página web o login)' if b'<html' in body[:4096].lower()
+                            or 'html' in content_type.lower()
+                            else 'contenido no JSON (%s)' % (content_type or 'sin tipo'))
+        return result
+    try:
+        data = json.loads(body.decode('utf-8', 'replace'))
+    except ValueError:
+        result['verdict'] = 'no es un manifest'
+        result['detail'] = 'el cuerpo dice ser JSON pero no se puede leer.'
+        return result
+    if not isinstance(data, dict):
+        result['verdict'] = 'no es un manifest'
+        result['detail'] = 'el JSON es una lista, no un objeto manifest.'
+        return result
+
+    validation = validate_manifest(data)
+    result['valid'] = validation['valid']
+    result['issues'] = validation['issues']
+    result['checks'] = validation['checks']
+    result['manifest'] = _manifest_summary(data)
+    if validation['valid']:
+        result['verdict'] = 'válida con avisos' if validation['issues'] else 'válida'
+        result['detail'] = 'manifest de Stremio reconocido.'
+    else:
+        missing = [c['name'] for c in validation['checks'] if c['required'] and not c['ok']]
+        result['verdict'] = 'no es un manifest'
+        result['detail'] = 'JSON válido pero no es un manifest de Stremio (falta o falla: %s).' % ', '.join(missing)
+    return result
+
+
+def scan_target(raw, deadline_seconds=TOTAL_BUDGET):
+    """Escanea las rutas candidatas del dominio dentro de un presupuesto de tiempo."""
+    target = normalize_target(raw)
+    candidates = build_candidates(target)
+    deadline = time.monotonic() + max(5, deadline_seconds)
+    results = []
+    for url in candidates:
+        if time.monotonic() > deadline:
+            skipped = _base_result(url)
+            skipped.update(verdict='omitida', detail='presupuesto de tiempo agotado')
+            results.append(skipped)
+            continue
+        results.append(check_manifest_url(url))
+    valid = [r for r in results if r['valid']]
+    rejected = [r for r in results if r['verdict'] in ('no es un manifest', 'rechazada')]
+    no_answer = [r for r in results if r['verdict'] in ('sin respuesta', 'omitida')]
+    blocked = [r for r in results if r['verdict'] == 'bloqueada']
+    install_url = valid[0]['url'] if valid else manifest_url_for(target)
+    summary = {
+        'probed': len(results),
+        'valid': len(valid),
+        'rejected': len(rejected),
+        'no_answer': len(no_answer),
+        'blocked': len(blocked),
+        'note': ('Escaneo de disponibilidad de hasta %d rutas; no se envían credenciales. '
+                 'Que una URL responda no confirma que el addon funcione en Stremio ni '
+                 'autoriza su uso.' % MAX_CANDIDATES),
+    }
+    return {'target': target, 'candidates': results, 'summary': summary, 'install': install_links(install_url)}
+
+
+# --------------------------------------------------------------------------
+# Generación del manifest
+# --------------------------------------------------------------------------
+
+def _slug(value, limit=40):
+    cleaned = re.sub(r'[^a-z0-9-]+', '-', (value or '').lower()).strip('-')
+    return (cleaned or 'addon')[:limit].strip('-')
+
+
+def default_addon_id(host):
+    """id estable derivado del dominio: ejemplo.com → com.ejemplo.addon."""
+    labels = [_slug(lab, 30) for lab in host.split('.') if lab]
+    reversed_name = '.'.join(reversed(labels))[:100].strip('.')
+    if not reversed_name:
+        return 'addon'
+    return reversed_name if reversed_name.endswith('.addon') else reversed_name + '.addon'
+
+
+def _clean_list(values, allowed, field):
+    if values is None:
+        return []
+    if not isinstance(values, (list, tuple)) or not all(isinstance(v, str) for v in values):
+        raise ManifestError('La opción %s debe ser una lista de textos.' % field)
+    cleaned = []
+    for value in values:
+        item = value.strip()
+        if item not in allowed:
+            raise ManifestError('Valor no admitido en %s: %s' % (field, item[:40]))
+        if item not in cleaned:
+            cleaned.append(item)
+    return cleaned
+
+
+def generate_manifest(target, options=None):
+    """Construye un manifest.json coherente para el dominio indicado."""
+    options = options or {}
+    if not isinstance(options, dict):
+        raise ManifestError('Las opciones del manifest no son válidas.')
+    host = target['host']
+    name = (options.get('name') or host).strip()[:80] or host
+    addon_id = (options.get('addon_id') or default_addon_id(host)).strip()[:120]
+    if not ID_RE.match(addon_id):
+        raise ManifestError('El id del addon solo admite letras, números, punto, guion, dos puntos y guion bajo.')
+    version = (options.get('version') or '1.0.0').strip()
+    if not VERSION_RE.match(version):
+        raise ManifestError('La versión debe tener formato 1.0.0 (semántico).')
+    resources = _clean_list(options.get('resources'), RESOURCES, 'resources') or ['catalog', 'meta', 'stream']
+    types = _clean_list(options.get('types'), TYPES, 'types') or ['movie', 'series']
+    prefixes = options.get('id_prefixes')
+    if isinstance(prefixes, str):
+        prefixes = [p.strip() for p in prefixes.split(',') if p.strip()]
+
+    manifest = {
+        'id': addon_id,
+        'version': version,
+        'name': name,
+        'description': (options.get('description') or 'Addon de Stremio servido desde %s.' % host).strip()[:300],
+    }
+    logo = (options.get('logo') or '').strip()
+    background = (options.get('background') or '').strip()
+    for field, value in (('logo', logo), ('background', background)):
+        if value:
+            parts = urlsplit(value)
+            if parts.scheme not in ('http', 'https') or not parts.hostname:
+                raise ManifestError('%s debe ser una URL absoluta http(s).' % field)
+            manifest[field] = value
+    manifest['resources'] = resources
+    manifest['types'] = types
+    catalogs = options.get('catalogs')
+    if catalogs is None:
+        catalogs = []
+        if 'catalog' in resources:
+            catalogs = [{'type': t, 'id': 'top', 'name': 'Destacados'} for t in types]
+    if not isinstance(catalogs, list):
+        raise ManifestError('catalogs debe ser una lista.')
+    if catalogs and 'catalog' not in resources:
+        raise ManifestError('Hay catálogos declarados pero el recurso catalog no está activo.')
+    for catalog in catalogs:
+        if not isinstance(catalog, dict):
+            raise ManifestError('Cada catálogo debe ser un objeto con type, id y name.')
+        catalog['type'] = str(catalog.get('type') or '')
+        catalog['id'] = str(catalog.get('id') or '')
+        catalog['name'] = str(catalog.get('name') or '')
+        if catalog['type'] not in types:
+            raise ManifestError('El catálogo "%s" usa un type que no está en types.' % (catalog['id'] or '?'))
+        if not CATALOG_ID_RE.match(catalog['id']):
+            raise ManifestError('El id de catálogo solo admite letras, números y . _ : -')
+        if not catalog['name'].strip():
+            raise ManifestError('Cada catálogo necesita un nombre.')
+        catalog['name'] = catalog['name'].strip()[:80]
+    if catalogs:
+        manifest['catalogs'] = catalogs
+    if prefixes:
+        if not isinstance(prefixes, list) or not all(isinstance(p, str) and p.strip() for p in prefixes):
+            raise ManifestError('idPrefixes debe ser una lista de textos, por ejemplo ["tt"].')
+        manifest['idPrefixes'] = [p.strip()[:12] for p in prefixes][:10]
+    else:
+        manifest['idPrefixes'] = []
+    if options.get('configurable', True):
+        manifest['behaviorHints'] = {'configurable': True}
+    return manifest
+
+
+def install_links(manifest_url):
+    """Enlaces de instalación/uso para el manifest indicado."""
+    secure = manifest_url.replace('http://', 'https://', 1) if manifest_url.startswith('http://') else manifest_url
+    protocol = secure.split('://', 1)[-1]
+    return {
+        'manifest': manifest_url,
+        'stremio': 'stremio://' + protocol,
+        'web': 'https://web.stremio.com/#/addons?addon=' + quote(secure, safe=''),
+    }
+
+
+def build_report(raw, options=None, scan=True):
+    """Escaneo del dominio (opt-in) + manifest generado + validación."""
+    target = normalize_target(raw)
+    if scan:
+        report = scan_target(target['input'])
+    else:
+        report = {'candidates': [], 'summary': {'probed': 0, 'valid': 0, 'rejected': 0,
+                                               'no_answer': 0, 'blocked': 0,
+                                               'note': 'Escaneo desactivado; solo se generó el manifest.'},
+                  'install': install_links(manifest_url_for(target))}
+    manifest = generate_manifest(target, options)
+    validation = validate_manifest(manifest)
+    best = next((c for c in report['candidates'] if c['valid']), None)
+    install = install_links(best['url'] if best else manifest_url_for(target))
+    return {
+        'target': {k: target[k] for k in ('input', 'scheme', 'host', 'url', 'is_manifest')},
+        'manifest': manifest,
+        'validation': {'valid': validation['valid'], 'checks': validation['checks'],
+                       'issues': validation['issues']},
+        'scan': {'candidates': report['candidates'], 'summary': report['summary']},
+        'install': install,
+    }
+
+
+__all__ = ['ManifestError', 'RESOURCES', 'TYPES', 'build_candidates', 'build_report',
+           'check_manifest_url', 'default_addon_id', 'generate_manifest', 'install_links',
+           'manifest_url_for', 'normalize_target', 'scan_target', 'validate_manifest',
+           'MAX_CANDIDATES']

@@ -23,6 +23,7 @@ Abre el puerto 3000. Para pruebas: `python -m unittest discover -s tests -v`.
 - **`network_security_config.xml`** parseado (dominios con HTTP permitido, pinning) y hallazgos de **exportación implícita** (Android < 12).
 - Secretos ampliados: claves Google/AWS, tokens GitHub/Slack/Stripe/SendGrid/Mailgun, JWT y claves privadas, siempre redactados.
 - Filtro y exportación JSON, con hash SHA-256 del archivo.
+- **Generador de `manifest.json` de Stremio** por dominio, con escaneo opcional de las rutas habituales y veredicto válida/rechazada (ver más abajo).
 - Sin ejecutar ni extraer archivos del APK. Procesamiento en memoria; no se guarda el APK en disco.
 - Límites de archivos, tamaño expandido y hallazgos; un análisis simultáneo.
 
@@ -106,6 +107,45 @@ python cli.py --code 5842501
 
 La cadena código → MediaFire → APK está cubierta con respuestas simuladas. No se ha confirmado la descarga real del código `5842501`: el entorno de desarrollo no tiene acceso a ese proveedor. La compatibilidad depende del formato de respuesta actual de AFTVnews.
 
+## Generador y escáner de manifest de Stremio (web)
+
+La pestaña **Manifest Stremio** del servidor web (botón superior) hace dos cosas
+en un solo paso:
+
+1. **Genera** un `manifest.json` de Stremio coherente para el dominio que pegues
+   (`id`, `version`, `name`, `resources`, `types`, `catalogs`, `idPrefixes`,
+   `logo`, `behaviorHints.configurable`…). El `id` se deriva del dominio
+   (`addon.ejemplo.com` → `com.ejemplo.addon`) y puedes ajustar nombre, versión,
+   recursos, tipos, prefijos, logo y catálogos. El JSON se valida al generarse y
+   se puede copiar o descargar como `manifest.json`.
+2. **Escanea** el dominio para llenar una tabla de **válidas** y **rechazadas**:
+   prueba hasta 10 rutas habituales —`/manifest.json`, `/stremio/manifest.json`,
+   `/addon/manifest.json`, `/api/manifest.json` (con la ruta base si la diste),
+   el subdominio `www` y el equivalente HTTP— y clasifica cada una con su motivo.
+
+Cómo se decide el veredicto:
+
+| Resultado | Criterio |
+| --- | --- |
+| **válida** | HTTP 2xx, cuerpo JSON con `id`, `version`, `name`, `resources` y `types` correctos. Se muestra id, versión, recursos, tipos y nº de catálogos. |
+| **válida con avisos** | Cumple lo obligatorio, pero usa tipos/recursos no estándar, declara catálogos sin el recurso `catalog` (o al revés) o pone `idPrefixes`/`logo` mal formados. |
+| **no es un manifest** | Responde HTML o login, un JSON que no es objeto, o un objeto al que le faltan campos obligatorios (se listan). |
+| **sin respuesta** | 404/403/429/5xx, timeout, DNS o TLS fallido. Se indica el código y el motivo. |
+| **bloqueada** | Destino privado/reservado o URL con credenciales: no se sondea (protección SSRF). |
+
+Los enlaces de resultado apuntan a `stremio://…` (instalar en la app) y a
+Stremio Web. La web no publica nada: para que el addon exista de verdad, el
+dominio debe servir ese JSON en la URL indicada. Un 200 confirma que la ruta
+existe y tiene forma de manifest; **no** demuestra que los handlers funcionen ni
+autoriza su uso.
+
+El escaneo es **opt-in** (casilla marcada por defecto en esta vista), no envía
+credenciales, tiene timeout por petición y presupuesto total, y solo trabaja con
+un dominio a la vez. En este entorno de desarrollo la salida a Internet está
+restringida, así que las pruebas de dominios reales deben ejecutarse en tu
+máquina o servidor. Código: `stremio_manifest.py`; pruebas:
+`tests/test_stremio_manifest.py`.
+
 ## Análisis estructurado (versión 3)
 
 Además de buscar cadenas, ahora se parsean las estructuras binarias de Android
@@ -171,5 +211,7 @@ MediaFire admite además `data-scrambled-url` Base64 y redirecciones literales r
 
 **Identidad del proyecto:** este repositorio es **APK Lens**, un analizador
 estático de APK. El nombre del repo (`Mi-stremio-Addon`) es histórico y no
-describe el contenido: no es un addon de Stremio ni pretende serlo. No hay código
-de Stremio ni de addons; todo el proyecto es el analizador.
+describe el contenido: no es un addon de Stremio. La única pieza relacionada con
+Stremio es la utilidad `stremio_manifest.py` (generar/validar un `manifest.json`
+y escanear las rutas de un dominio), añadida como herramienta aparte; el resto
+del proyecto es el analizador de APK.
