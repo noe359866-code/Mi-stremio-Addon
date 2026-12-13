@@ -5,19 +5,24 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
-from stremio_manifest import (_decode_content, ManifestError, build_candidates, build_report,
+from stremio_manifest import (_decode_content, check_endpoint, clean_extra_routes, ManifestError,
+                              build_candidates, build_report, probe_endpoints, suggest_endpoints,
                               check_manifest_url, default_addon_id, generate_manifest,
                               normalize_target, scan_target, validate_manifest)
 
 
 class Response(io.BytesIO):
-    def __init__(self, body, kind='application/json', status=200):
+    def __init__(self, body, kind='application/json', status=200, final_url=None):
         super().__init__(body)
         self.headers = {'Content-Type': kind}
         self.status = status
+        self.final_url = final_url
 
     def getcode(self):
         return self.status
+
+    def geturl(self):
+        return self.final_url
 
 
 GOOD = {'id': 'org.example.addon', 'version': '1.0.0', 'name': 'Ejemplo',
@@ -278,3 +283,81 @@ class BuildReportTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ExtraRouteTests(unittest.TestCase):
+    def test_normalizes(self):
+        self.assertEqual(clean_extra_routes('stremio/manifest.json, /x.json'), ['/stremio/manifest.json', '/x.json'])
+
+    def test_rejects(self):
+        for bad in ('https://otro.com/manifest.json', '/../etc/passwd', '//evil.com/x', '/a b'):
+            with self.assertRaises(ManifestError, msg=bad):
+                clean_extra_routes(bad)
+
+    def test_added_first(self):
+        urls = build_candidates(normalize_target('ejemplo.com'), ['/custom/manifest.json'])
+        self.assertEqual(urls[0], 'https://ejemplo.com/custom/manifest.json')
+        self.assertLessEqual(len(urls), 10)
+
+
+class EndpointTests(unittest.TestCase):
+    def test_suggests_only_declared(self):
+        manifest = {'resources': ['catalog', 'stream'], 'types': ['movie'],
+                    'catalogs': [{'type': 'movie', 'id': 'top', 'name': 'T'}]}
+        urls = [e['url'] for e in suggest_endpoints('https://a.com/manifest.json', manifest)]
+        self.assertIn('https://a.com/manifest.json/catalog/movie/top.json', urls)
+        self.assertIn('https://a.com/manifest.json/stream/movie/tt1375666.json', urls)
+        self.assertFalse(any('/meta/' in u for u in urls))
+        self.assertFalse(any('/subtitles/' in u for u in urls))
+
+    def test_catalog_ok(self):
+        with patch('stremio_manifest.validate_probe_url'), patch('stremio_manifest.build_opener') as opener:
+            opener.return_value.open.return_value = Response(b'{"metas":[{"id":"tt1","type":"movie"}]}')
+            r = check_endpoint({'label': 'Catálogo', 'url': 'https://a.com/catalog/movie/top.json'})
+        self.assertEqual(r['verdict'], 'responde')
+        self.assertEqual(r['items'], 1)
+        self.assertIn('tt1', r['detail'])
+
+    def test_catalog_shape_wrong(self):
+        with patch('stremio_manifest.validate_probe_url'), patch('stremio_manifest.build_opener') as opener:
+            opener.return_value.open.return_value = Response(b'{"data":[]}')
+            r = check_endpoint({'label': 'Catálogo', 'url': 'https://a.com/catalog/movie/top.json'})
+        self.assertEqual(r['verdict'], 'forma inesperada')
+
+    def test_probe_endpoints_bounded(self):
+        with patch('stremio_manifest.check_endpoint', side_effect=lambda e: {'verdict': 'responde'}):
+            out = probe_endpoints('https://a.com/manifest.json', {'resources': ['catalog', 'meta', 'stream', 'subtitles'],
+                                                                  'types': ['movie'], 'catalogs': []})
+        self.assertLessEqual(out['summary']['probed'], 6)
+        self.assertEqual(out['summary']['ok'], out['summary']['probed'])
+
+
+class LatencyTests(unittest.TestCase):
+    @patch('stremio_manifest.validate_probe_url')
+    @patch('stremio_manifest.build_opener')
+    def test_latency_and_redirect(self, opener, _validate):
+        opener.return_value.open.return_value = Response(b'{"a":1}', final_url='http://ejemplo.com/manifest.json')
+        r = check_manifest_url('https://ejemplo.com/manifest.json')
+        self.assertIn('latency_ms', r)
+        self.assertEqual(r['final_url'], 'http://ejemplo.com/manifest.json')
+        self.assertTrue(any('sin cifrar' in i for i in r['issues']))
+
+
+class BuildReportTests2(unittest.TestCase):
+    def test_endpoints_included_only_when_found(self):
+        with patch('stremio_manifest.check_manifest_url') as check, \
+                patch('stremio_manifest.probe_endpoints') as probe:
+            check.return_value = {'url': 'https://e.com/manifest.json', 'verdict': 'válida', 'valid': True,
+                                  'http_status': 200, 'manifest': {'name': 'X'}, 'issues': [],
+                                  'manifest_obj': {'resources': ['catalog'], 'types': ['movie'], 'catalogs': []}}
+            probe.return_value = {'results': [{'label': 'Catálogo'}], 'summary': {'probed': 1, 'ok': 1, 'note': 'n'}}
+            r = build_report('e.com', {}, scan=True, endpoints=True)
+        self.assertIn('endpoints', r)
+        probe.assert_called_once()
+
+    def test_endpoints_absent_when_no_valid_manifest(self):
+        with patch('stremio_manifest.check_manifest_url') as check:
+            check.return_value = {'url': 'https://e.com/manifest.json', 'verdict': 'sin respuesta',
+                                  'valid': False, 'http_status': 404, 'manifest': None, 'issues': []}
+            r = build_report('e.com', {}, scan=True, endpoints=True)
+        self.assertNotIn('endpoints', r)

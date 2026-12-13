@@ -1,65 +1,117 @@
 import json
 import os
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from analyzer import analyze, MAX_UPLOAD
 from api_probe import verify_candidates, MAX_PROBES
-from stremio_manifest import ManifestError, build_report, scan_target
+from stremio_manifest import (ManifestError, build_report, probe_endpoints,
+                              scan_target)
 
 ROOT = Path(__file__).parent / 'public'
 LOCK = threading.BoundedSemaphore(1)
 VERIFY_LOCK = threading.BoundedSemaphore(1)
 STREMIO_LOCK = threading.BoundedSemaphore(1)
 
+# Simple in-process rate limit: N requests per window per client IP.
+RATE_LIMIT = int(os.environ.get('RATE_LIMIT', '30'))
+RATE_WINDOW = 60
+RATE_HITS = {}
+RATE_LOCK = threading.Lock()
+
+
+def rate_limited(ip):
+    """Return True when the client exceeded RATE_LIMIT requests in RATE_WINDOW."""
+    if RATE_LIMIT <= 0:
+        return False
+    now = time.monotonic()
+    with RATE_LOCK:
+        hits = [t for t in RATE_HITS.get(ip, []) if now - t < RATE_WINDOW]
+        hits.append(now)
+        RATE_HITS[ip] = hits
+        if len(RATE_HITS) > 5000:  # keep memory bounded
+            RATE_HITS.clear()
+            RATE_HITS[ip] = hits
+        return len(hits) > RATE_LIMIT
+
+
 class Handler(BaseHTTPRequestHandler):
+    server_version = 'APKLens/1.2'
+    sys_version = ''
+
+    def log_message(self, fmt, *args):
+        # Store no query strings or bodies; paths only.
+        path = (self.path or '').split('?', 1)[0]
+        print('%s %s %s' % (self.address_string(), self.command, path), flush=True)
+
     def reply(self, status, data, kind='application/json; charset=utf-8'):
         self.send_response(status)
         self.send_header('Content-Type', kind)
         self.send_header('Content-Length', str(len(data)))
         self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('X-Frame-Options', 'DENY')
         self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Security-Policy',
+                         "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                         "style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; "
+                         "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
         self.end_headers()
         self.wfile.write(data)
 
+    def error(self, status, message):
+        return self.reply(status, json.dumps({'error': message}, ensure_ascii=False).encode('utf-8'))
+
     def do_GET(self):
-        if self.path == '/healthz':
-            return self.reply(200, b'{"ok":true}', 'application/json; charset=utf-8')
-        if self.path not in ('/', '/index.html'):
-            return self.reply(404, b'Not found', 'text/plain')
+        path = (self.path or '').split('?', 1)[0]
+        if path == '/healthz':
+            return self.reply(200, json.dumps({'ok': True, 'rate_limit': RATE_LIMIT}).encode())
+        if path not in ('/', '/index.html'):
+            return self.reply(404, b'Not found', 'text/plain; charset=utf-8')
         self.reply(200, (ROOT / 'index.html').read_bytes(), 'text/html; charset=utf-8')
 
     def _read_body(self, limit):
-        length = int(self.headers.get('Content-Length', '0'))
+        length = int(self.headers.get('Content-Length', '0') or 0)
         if length <= 0 or length > limit:
-            raise ValueError('Carga vacía o demasiado grande.')
+            raise ValueError('Carga vacía o demasiado grande.' if length <= 0 else 'La carga supera el límite permitido.')
         blob = self.rfile.read(length)
         if len(blob) != length:
             raise ValueError('La carga está incompleta.')
         return blob
 
+    def _json_body(self, limit):
+        try:
+            raw = self._read_body(limit)
+        except ValueError:
+            raise
+        try:
+            return json.loads(raw.decode('utf-8'))
+        except (UnicodeDecodeError, ValueError):
+            raise ValueError('El cuerpo debe ser JSON UTF-8 válido.')
+
     def _analyze(self):
         if not LOCK.acquire(blocking=False):
-            return self.reply(429, json.dumps({'error': 'Hay otro análisis en curso. Intenta de nuevo.'}).encode())
+            return self.error(429, 'Hay otro análisis en curso. Intenta de nuevo.')
         try:
             self.connection.settimeout(90)
             blob = self._read_body(MAX_UPLOAD)
             result = analyze(blob, 'archivo.apk')
             self.reply(200, json.dumps(result).encode())
         except ValueError as exc:
-            self.reply(400, json.dumps({'error': str(exc)}).encode())
+            self.error(400, str(exc))
         except Exception:
-            self.reply(400, json.dumps({'error': 'No se pudo leer el APK. Puede estar dañado o no ser compatible.'}).encode())
+            self.error(400, 'No se pudo leer el APK. Puede estar dañado o no ser compatible.')
         finally:
             LOCK.release()
 
     def _verify(self):
         # Opt-in network probing of candidate APIs. Never automatic.
         if not VERIFY_LOCK.acquire(blocking=False):
-            return self.reply(429, json.dumps({'error': 'Hay otra verificación en curso. Intenta de nuevo.'}).encode())
+            return self.error(429, 'Hay otra verificación en curso. Intenta de nuevo.')
         try:
             self.connection.settimeout(120)
-            payload = json.loads(self._read_body(64 * 1024).decode('utf-8'))
+            payload = self._json_body(64 * 1024)
             urls = payload.get('urls') if isinstance(payload, dict) else None
             if not isinstance(urls, list) or not urls or not all(isinstance(u, str) for u in urls):
                 raise ValueError('Envía {"urls": [...]} con las APIs candidatas a verificar.')
@@ -67,65 +119,101 @@ class Handler(BaseHTTPRequestHandler):
                 urls = urls[:MAX_PROBES]
             self.reply(200, json.dumps(verify_candidates(urls)).encode())
         except ValueError as exc:
-            self.reply(400, json.dumps({'error': str(exc)}).encode())
+            self.error(400, str(exc))
         except Exception:
-            self.reply(400, json.dumps({'error': 'No se pudo completar la verificación.'}).encode())
+            self.error(400, 'No se pudo completar la verificación.')
         finally:
             VERIFY_LOCK.release()
+
+    def _stremio_payload(self):
+        payload = self._json_body(16 * 1024)
+        if not isinstance(payload, dict) or not isinstance(payload.get('domain'), str):
+            raise ValueError('Envía {"domain": "ejemplo.com"} para generar y escanear el manifest.')
+        return payload
 
     def _stremio(self):
         # Manifest generator + opt-in scan of a single domain. Bounded in module.
         if not STREMIO_LOCK.acquire(blocking=False):
-            return self.reply(429, json.dumps({'error': 'Hay otro escaneo de manifest en curso. Intenta de nuevo.'}).encode())
+            return self.error(429, 'Hay otro escaneo de manifest en curso. Intenta de nuevo.')
         try:
             self.connection.settimeout(120)
-            payload = json.loads(self._read_body(16 * 1024).decode('utf-8'))
-            if not isinstance(payload, dict) or not isinstance(payload.get('domain'), str):
-                raise ValueError('Envía {"domain": "ejemplo.com"} para generar y escanear el manifest.')
+            payload = self._stremio_payload()
             options = payload.get('options') or {}
-            data = build_report(payload['domain'], options, scan=payload.get('scan') is not False)
+            if not isinstance(options, dict):
+                raise ValueError('"options" debe ser un objeto.')
+            extra_routes = payload.get('routes')
+            data = build_report(payload['domain'], options,
+                                scan=payload.get('scan') is not False,
+                                extra_routes=extra_routes,
+                                endpoints=payload.get('endpoints') is True)
             self.reply(200, json.dumps(data).encode())
         except ManifestError as exc:
-            self.reply(400, json.dumps({'error': str(exc)}).encode())
+            self.error(400, str(exc))
         except ValueError as exc:
-            self.reply(400, json.dumps({'error': str(exc)}).encode())
+            self.error(400, str(exc))
         except Exception:
-            self.reply(400, json.dumps({'error': 'No se pudo generar o escanear el manifest.'}).encode())
+            self.error(500, 'No se pudo generar o escanear el manifest. Revisa el dominio e inténtalo de nuevo.')
         finally:
             STREMIO_LOCK.release()
 
     def _stremio_scan(self):
         # Re-scan endpoint used by the "scan only" action of the Stremio view.
         if not STREMIO_LOCK.acquire(blocking=False):
-            return self.reply(429, json.dumps({'error': 'Hay otro escaneo de manifest en curso. Intenta de nuevo.'}).encode())
+            return self.error(429, 'Hay otro escaneo de manifest en curso. Intenta de nuevo.')
         try:
             self.connection.settimeout(120)
-            payload = json.loads(self._read_body(16 * 1024).decode('utf-8'))
-            if not isinstance(payload, dict) or not isinstance(payload.get('domain'), str):
-                raise ValueError('Envía {"domain": "ejemplo.com"} para escanear el manifest.')
-            data = scan_target(payload['domain'])
+            payload = self._stremio_payload()
+            data = scan_target(payload['domain'], extra_routes=payload.get('routes'))
             self.reply(200, json.dumps({'candidates': data['candidates'],
                                         'summary': data['summary'],
                                         'install': data['install']}).encode())
         except ManifestError as exc:
-            self.reply(400, json.dumps({'error': str(exc)}).encode())
+            self.error(400, str(exc))
         except ValueError as exc:
-            self.reply(400, json.dumps({'error': str(exc)}).encode())
+            self.error(400, str(exc))
         except Exception:
-            self.reply(400, json.dumps({'error': 'No se pudo completar el escaneo del dominio.'}).encode())
+            self.error(500, 'No se pudo completar el escaneo del dominio.')
+        finally:
+            STREMIO_LOCK.release()
+
+    def _stremio_endpoints(self):
+        if not STREMIO_LOCK.acquire(blocking=False):
+            return self.error(429, 'Hay otro sondeo de endpoints en curso. Intenta de nuevo.')
+        try:
+            self.connection.settimeout(120)
+            payload = self._stremio_payload()
+            manifest = payload.get('manifest')
+            manifest_url = payload.get('manifest_url')
+            if not isinstance(manifest, dict) or not isinstance(manifest_url, str):
+                raise ValueError('Envía {"manifest_url": "...", "manifest": {...}} para sondear los endpoints.')
+            data = probe_endpoints(manifest_url, manifest)
+            self.reply(200, json.dumps(data).encode())
+        except ManifestError as exc:
+            self.error(400, str(exc))
+        except ValueError as exc:
+            self.error(400, str(exc))
+        except Exception:
+            self.error(500, 'No se pudieron sondear los endpoints del addon.')
         finally:
             STREMIO_LOCK.release()
 
     def do_POST(self):
-        if self.path == '/api/analyze':
+        path = (self.path or '').split('?', 1)[0]
+        if path not in ('/api/analyze', '/api/verify', '/api/stremio',
+                        '/api/stremio/scan', '/api/stremio/endpoints'):
+            return self.reply(404, b'{}')
+        if rate_limited(self.client_address[0]):
+            return self.error(429, 'Demasiadas peticiones seguidas. Espera un minuto e inténtalo de nuevo.')
+        if path == '/api/analyze':
             return self._analyze()
-        if self.path == '/api/verify':
+        if path == '/api/verify':
             return self._verify()
-        if self.path == '/api/stremio':
+        if path == '/api/stremio':
             return self._stremio()
-        if self.path == '/api/stremio/scan':
+        if path == '/api/stremio/scan':
             return self._stremio_scan()
-        return self.reply(404, b'{}')
+        return self._stremio_endpoints()
+
 
 def main():
     # Railway (and most PaaS) inject the port through $PORT; bind 0.0.0.0 for the proxy.

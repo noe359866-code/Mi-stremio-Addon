@@ -96,12 +96,42 @@ def manifest_url_for(target):
 # Rutas candidatas
 # --------------------------------------------------------------------------
 
-def build_candidates(target):
+ROUTE_RE = re.compile(r'^/[A-Za-z0-9._~%/:-]{0,120}$')
+
+
+def clean_extra_routes(routes, limit=4):
+    """Normaliza rutas personalizadas: 'stremio/manifest.json' → '/stremio/manifest.json'."""
+    if routes is None:
+        return []
+    if isinstance(routes, str):
+        routes = routes.replace('\n', ',').split(',')
+    if not isinstance(routes, (list, tuple)):
+        raise ManifestError('Las rutas personalizadas deben ser una lista de textos.')
+    cleaned = []
+    for raw in routes:
+        route = str(raw).strip()
+        if not route:
+            continue
+        if '://' in route or route.startswith('//'):
+            raise ManifestError('Las rutas personalizadas no llevan dominio: usa solo la ruta, p. ej. /manifest.json.')
+        if not route.startswith('/'):
+            route = '/' + route
+        if '..' in route or not ROUTE_RE.match(route):
+            raise ManifestError('Ruta personalizada no válida: %s' % route[:60])
+        if route not in cleaned:
+            cleaned.append(route)
+        if len(cleaned) >= limit:
+            break
+    return cleaned
+
+
+def build_candidates(target, extra_routes=None):
     """URLs de manifest a sondear, acotadas y sin duplicados."""
     if target['is_manifest']:
         return [target['url']]
     scheme, netloc, path = target['scheme'], target['netloc'], target['path']
-    urls = []
+    urls = ['%s://%s%s%s' % (scheme, netloc, path, route)
+            for route in clean_extra_routes(extra_routes)]
     suffixes = ('/manifest.json',) if path else (
         '/manifest.json', '/stremio/manifest.json', '/addon/manifest.json', '/api/manifest.json')
     for suffix in suffixes:
@@ -270,7 +300,7 @@ def _fetch(url):
             chunks.append(chunk)
             total += len(chunk)
         body = _decode_content(b''.join(chunks), response.headers.get('Content-Encoding', ''))
-        return status, content_type, body
+        return status, content_type, body, response.geturl()
 
 
 def _base_result(url):
@@ -279,7 +309,14 @@ def _base_result(url):
 
 
 def check_manifest_url(url):
-    """Sondea una URL y clasifica si responde como manifest de Stremio."""
+    """Sondea una URL y clasifica si responde como manifest de Stremio (con latencia)."""
+    started = time.monotonic()
+    result = _check(url)
+    result['latency_ms'] = max(0, int((time.monotonic() - started) * 1000))
+    return result
+
+
+def _check(url):
     result = _base_result(url)
     if '[oculto]' in url:
         result.update(verdict='bloqueada', detail='Ruta redactada; no se puede sondear.')
@@ -290,7 +327,7 @@ def check_manifest_url(url):
         result.update(verdict='bloqueada', detail=str(exc))
         return result
     try:
-        status, content_type, body = _fetch(url)
+        status, content_type, body, final_url = _fetch(url)
     except HTTPError as exc:
         result['http_status'] = exc.code
         result['detail'] = {401: 'requiere autenticación', 403: 'acceso denegado',
@@ -306,6 +343,10 @@ def check_manifest_url(url):
 
     result['http_status'] = status
     result['content_type'] = content_type
+    if final_url and final_url != url:
+        result['final_url'] = final_url
+        if final_url.startswith('http://') and url.startswith('https://'):
+            result['issues'] = ['Redirige de HTTPS a HTTP: la descarga del manifest queda sin cifrar.']
     if not 200 <= status < 300:
         result['detail'] = 'el servidor no devolvió el manifest (HTTP %s).' % status
         return result
@@ -332,9 +373,10 @@ def check_manifest_url(url):
 
     validation = validate_manifest(data)
     result['valid'] = validation['valid']
-    result['issues'] = validation['issues']
+    result['issues'] = list(result.get('issues') or []) + validation['issues']
     result['checks'] = validation['checks']
     result['manifest'] = _manifest_summary(data)
+    result['manifest_obj'] = data
     if validation['valid']:
         result['verdict'] = 'válida con avisos' if validation['issues'] else 'válida'
         result['detail'] = 'manifest de Stremio reconocido.'
@@ -345,6 +387,145 @@ def check_manifest_url(url):
     return result
 
 
+# --------------------------------------------------------------------------
+# Sondeo de endpoints del addon (opt-in, ligado a un manifest válido)
+# --------------------------------------------------------------------------
+
+PROBES_PER_RESOURCE = 1
+MAX_ENDPOINTS = 6
+STREAM_TIMEOUT = 10
+
+
+def _endpoint_url(manifest_url, path):
+    return manifest_url.rstrip('/') + path
+
+
+def suggest_endpoints(manifest_url, manifest):
+    """Adivina endpoints mínimos según el manifest. No inventa ids ajenos: usa 'tt1375666'."""
+    base = manifest_url.rstrip('/')
+    resources = [r for r in (_resource_name(x) for x in manifest.get('resources') or []) if r]
+    types = [t for t in manifest.get('types') or [] if isinstance(t, str)]
+    catalogs = [c for c in manifest.get('catalogs') or [] if isinstance(c, dict)]
+    out = []
+    if 'catalog' in resources and catalogs and types:
+        cat = catalogs[0]
+        ctype = cat.get('type') if cat.get('type') in types else types[0]
+        cid = cat.get('id') if isinstance(cat.get('id'), str) and cat.get('id') else 'top'
+        out.append({'label': 'Catálogo', 'url': _endpoint_url(base, '/catalog/%s/%s.json' % (ctype, cid))})
+    if 'meta' in resources and types:
+        kind = 'series' if 'series' in types and 'movie' not in types else 'movie'
+        out.append({'label': 'Meta', 'url': _endpoint_url(base, '/meta/%s/tt1375666.json' % kind)})
+    if 'stream' in resources and types:
+        kind = 'series' if 'series' in types and 'movie' not in types else 'movie'
+        out.append({'label': 'Stream', 'url': _endpoint_url(base, '/stream/%s/tt1375666.json' % kind)})
+    if 'subtitles' in resources and types:
+        out.append({'label': 'Subtítulos', 'url': _endpoint_url(base, '/subtitles/movie/tt1375666/video.json')})
+    if 'addon_catalog' in resources:
+        out.append({'label': 'addon_catalog', 'url': _endpoint_url(base, '/addon_catalog.json')})
+    return out[:MAX_ENDPOINTS]
+
+
+def check_endpoint(entry):
+    """Sondea un endpoint y valida la forma de la respuesta. Sin credenciales."""
+    result = {'label': entry.get('label', ''), 'url': entry['url'], 'verdict': 'sin respuesta',
+              'http_status': None, 'detail': '', 'latency_ms': None, 'items': None, 'keys': []}
+    started = time.monotonic()
+    try:
+        validate_probe_url(entry['url'])
+    except ProbeError as exc:
+        result.update(verdict='bloqueada', detail=str(exc))
+        return result
+    try:
+        status, content_type, body, _final = _fetch_endpoint(entry['url'])
+    except HTTPError as exc:
+        result['http_status'] = exc.code
+        result['detail'] = {401: 'requiere autenticación', 403: 'acceso denegado', 404: 'no existe',
+                            429: 'rate limit'}.get(exc.code, 'error HTTP del servidor')
+        return result
+    except (URLError, TimeoutError, OSError):
+        result['detail'] = 'timeout, DNS o TLS'
+        return result
+    except ValueError:
+        result['detail'] = 'respuesta o URL con formato no válido'
+        return result
+    finally:
+        if result['latency_ms'] is None:
+            result['latency_ms'] = max(0, int((time.monotonic() - started) * 1000))
+
+    result['http_status'] = status
+    if not 200 <= status < 300:
+        result['detail'] = 'el servidor respondió HTTP %s' % status
+        return result
+    try:
+        data = json.loads(body.lstrip(b'\xef\xbb\xbf \t\r\n').decode('utf-8', 'replace'), strict=False)
+    except ValueError:
+        result.update(verdict='respuesta no JSON', detail='responde %s, no JSON' % (content_type or 'sin tipo'))
+        return result
+    if not isinstance(data, dict):
+        result.update(verdict='respuesta no JSON', detail='el JSON no es un objeto')
+        return result
+
+    keys = sorted(data.keys())[:12]
+    result['keys'] = keys
+    if result['label'] == 'Catálogo':
+        metas = data.get('metas')
+        if isinstance(metas, list):
+            result['items'] = len(metas)
+            first = metas[0] if metas and isinstance(metas[0], dict) else None
+            result['verdict'] = 'responde'
+            result['detail'] = 'catálogo con %d elemento(s)%s' % (
+                len(metas), (' · primer id: %s' % str(first.get('id'))[:40]) if first else '')
+        else:
+            result['verdict'] = 'forma inesperada'
+            result['detail'] = 'no trae la clave "metas" que devuelve /catalog'
+    elif result['label'] == 'Stream':
+        streams = data.get('streams')
+        result['verdict'] = 'responde' if isinstance(streams, list) else 'forma inesperada'
+        result['items'] = len(streams) if isinstance(streams, list) else None
+        result['detail'] = ('%d stream(s)' % len(streams)) if isinstance(streams, list) else 'no trae "streams"'
+    else:
+        result['verdict'] = 'responde'
+        result['detail'] = 'JSON con claves: ' + (', '.join(keys) or 'ninguna')
+    return result
+
+
+def _fetch_endpoint(url):
+    request = Request(url, headers={
+        'User-Agent': UA, 'Accept': 'application/json, */*;q=0.8',
+        'Accept-Encoding': 'gzip, deflate', 'Connection': 'close',
+    })
+    opener = build_opener(_ProbeRedirects())
+    with opener.open(request, timeout=STREAM_TIMEOUT) as response:
+        status = getattr(response, 'status', None) or response.getcode()
+        content_type = response.headers.get('Content-Type', '') or ''
+        chunks, total = [], 0
+        reader = getattr(response, 'read1', response.read)
+        while total < MAX_BODY:
+            chunk = reader(min(65536, MAX_BODY - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        body = _decode_content(b''.join(chunks), response.headers.get('Content-Encoding', ''))
+        return status, content_type, body, response.geturl()
+
+
+def probe_endpoints(manifest_url, manifest):
+    """Sondea los endpoints sugeridos en paralelo. Devuelve resultados y resumen."""
+    entries = suggest_endpoints(manifest_url, manifest)
+    if not entries:
+        return {'results': [], 'summary': {'probed': 0, 'ok': 0,
+                                           'note': 'El manifest no declara recursos con endpoint consultable.'}}
+    with ThreadPoolExecutor(max_workers=min(PARALLEL, len(entries))) as pool:
+        results = list(pool.map(check_endpoint, entries))
+    return {'results': results, 'summary': {
+        'probed': len(results),
+        'ok': sum(r['verdict'] == 'responde' for r in results),
+        'note': ('Sondeo de endpoints con ids de ejemplo (tt1375666). No se envían credenciales. '
+                 'Una respuesta 200 no prueba que los datos sean correctos ni autoriza su uso.'),
+    }}
+
+
 def _scan_one(url, deadline):
     if time.monotonic() > deadline:
         skipped = _base_result(url)
@@ -353,10 +534,10 @@ def _scan_one(url, deadline):
     return check_manifest_url(url)
 
 
-def scan_target(raw, deadline_seconds=TOTAL_BUDGET):
+def scan_target(raw, deadline_seconds=TOTAL_BUDGET, extra_routes=None):
     """Escanea las rutas candidatas en paralelo dentro de un presupuesto de tiempo."""
     target = normalize_target(raw)
-    candidates = build_candidates(target)
+    candidates = build_candidates(target, extra_routes)
     deadline = time.monotonic() + max(5, deadline_seconds)
     workers = max(1, min(PARALLEL, len(candidates)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -369,6 +550,8 @@ def scan_target(raw, deadline_seconds=TOTAL_BUDGET):
     summary = {
         'probed': len(results) - len(blocked),
         'tried': len(results),
+        'errors': sum(r['verdict'] == 'sin respuesta' for r in results),
+        'fastest_ms': min([r['latency_ms'] for r in results if r.get('latency_ms') is not None] or [0]) or None,
         'valid': len(valid),
         'rejected': len(rejected),
         'no_answer': len(no_answer),
@@ -495,11 +678,11 @@ def install_links(manifest_url):
     }
 
 
-def build_report(raw, options=None, scan=True):
+def build_report(raw, options=None, scan=True, extra_routes=None, endpoints=False):
     """Escaneo del dominio (opt-in) + manifest generado + validación."""
     target = normalize_target(raw)
     if scan:
-        report = scan_target(target['input'])
+        report = scan_target(target['input'], extra_routes=extra_routes)
     else:
         report = {'candidates': [], 'summary': {'probed': 0, 'valid': 0, 'rejected': 0,
                                                'no_answer': 0, 'blocked': 0,
@@ -509,7 +692,11 @@ def build_report(raw, options=None, scan=True):
     validation = validate_manifest(manifest)
     best = next((c for c in report['candidates'] if c['valid']), None)
     install = install_links(best['url'] if best else manifest_url_for(target))
-    return {
+    probed = None
+    endpoint_base = best or next((c for c in report['candidates'] if c.get('manifest_obj') is not None), None)
+    if endpoints and endpoint_base is not None:
+        probed = probe_endpoints(endpoint_base['url'], endpoint_base['manifest_obj'])
+    payload = {
         'target': {k: target[k] for k in ('input', 'scheme', 'host', 'url', 'is_manifest')},
         'manifest': manifest,
         'validation': {'valid': validation['valid'], 'checks': validation['checks'],
@@ -517,9 +704,13 @@ def build_report(raw, options=None, scan=True):
         'scan': {'candidates': report['candidates'], 'summary': report['summary']},
         'install': install,
     }
+    if probed is not None:
+        payload['endpoints'] = probed
+    return payload
 
 
 __all__ = ['ManifestError', 'RESOURCES', 'TYPES', 'build_candidates', 'build_report',
+           'check_endpoint', 'clean_extra_routes', 'probe_endpoints', 'suggest_endpoints',
            'check_manifest_url', 'default_addon_id', 'generate_manifest', 'install_links',
            'manifest_url_for', 'normalize_target', 'scan_target', 'validate_manifest',
            'MAX_CANDIDATES']

@@ -58,6 +58,9 @@ Detalles que importan en producción:
 - **Healthcheck**: `GET /healthz` responde `{"ok":true}` sin tocar red.
 - **Escaneo**: hasta 10 rutas en paralelo (5 hilos), 8 s por petición y 40 s de
   presupuesto total. `POST /api/stremio/scan` usará la red del contenedor.
+- **Límite de peticiones**: 30/minuto por IP. Ajusta `RATE_LIMIT` (por ejemplo
+  `RATE_LIMIT=120`) si esperas más tráfico; el escaneo de endpoints añade hasta
+  6 peticiones salientes por operación.
 - **Un escaneo a la vez** por proceso (`429` si llega otro). Para más tráfico,
   sube réplicas o añade una cola; el servidor es de un solo proceso.
 - **SSRF**: se bloquean IP privadas/reservadas. En Railway el contenedor puede
@@ -160,6 +163,13 @@ en un solo paso:
    prueba hasta 10 rutas habituales —`/manifest.json`, `/stremio/manifest.json`,
    `/addon/manifest.json`, `/api/manifest.json` (con la ruta base si la diste),
    el subdominio `www` y el equivalente HTTP— y clasifica cada una con su motivo.
+   Acepta hasta 4 **rutas personalizadas** (`/v1/manifest.json`) y muestra
+   latencia, código HTTP, redirección final y aviso si redirige de HTTPS a HTTP.
+3. **Prueba los endpoints del addon** (cuarto paso, opt-in) cuando hay un
+   manifest válido: construye `/catalog/<tipo>/<id>.json`, `/meta/…`,
+   `/stream/movie/tt1375666.json`, `/subtitles/…` o `/addon_catalog.json` según
+   los recursos declarados y comprueba la forma de la respuesta (`metas`,
+   `streams`). Usa ids de ejemplo; no inventa catálogos ni credenciales.
 
 Cómo se decide el veredicto:
 
@@ -183,6 +193,22 @@ un dominio a la vez. En este entorno de desarrollo la salida a Internet está
 restringida, así que las pruebas de dominios reales deben ejecutarse en tu
 máquina o servidor. Código: `stremio_manifest.py`; pruebas:
 `tests/test_stremio_manifest.py`.
+
+### Interfaz y control de errores
+
+- Diseño oscuro con sistema de tokens (colores, radios, sombras), indicadores de
+  estado, métricas, insignias por veredicto, filtros por resultado y vista
+  responsive. El formulario se guarda en `localStorage` y hay atajo
+  `Ctrl/⌘+Enter`.
+- Cliente: tiempo máximo por petición con `AbortController`, mensajes por tipo
+  (`429`, `5xx`, red caída, JSON ilegible), avisos flotantes (toasts), estados de
+  carga con spinner, validación del dominio en vivo y validación previa del APK
+  (extensión, tamaño, archivo vacío). Botones bloqueados mientras se opera.
+- Servidor: errores JSON claros (`400`/`404`/`429`/`500`), límite de
+  **30 peticiones por minuto e IP** (`RATE_LIMIT`, `0` lo desactiva), una
+  operación pesada a la vez (`429`), cuerpos limitados y cabeceras
+  `Content-Security-Policy`, `X-Frame-Options: DENY`, `Referrer-Policy:
+  no-referrer` y `nosniff`. Los logs no guardan cuerpos ni query strings.
 
 ## Análisis estructurado (versión 3)
 
