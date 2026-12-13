@@ -75,6 +75,15 @@ contenedor no arrancó o escucha en otro sitio. Revisa en este orden:
 6. Comprueba la URL completa: `https://…/healthz`, no `/health`; y que el
    proyecto esté en la región/estado *Active*.
 
+**Causas más frecuentes del 502** y qué hacer:
+
+| Síntoma en los logs de Railway | Causa | Solución |
+| --- | --- | --- |
+| No aparece ninguna línea `APK Lens arrancando…` | El build falló o el builder no encontró Python | Usa el builder **Dockerfile** (ya está en `railway.json`) y haz *Redeploy* |
+| `ERROR: no se pudo escuchar en 0.0.0.0:…` | Otro proceso ocupa el puerto o el start command es distinto | Deja el start command vacío (lo pone el Dockerfile) |
+| `AVISO: falta public/index.html` | La imagen no copió `public/` | Despliega desde `main`, donde ya está el Dockerfile corregido |
+| App arranca pero el dominio no responde | `PORT` fijado a mano o healthcheck mal configurado | Borra la variable `PORT`; deja el healthcheck en `/healthz` |
+
 El servidor también valida el arranque localmente:
 
 ```sh
