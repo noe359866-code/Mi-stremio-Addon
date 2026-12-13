@@ -184,6 +184,12 @@ en un solo paso:
    **vacío** (`metas: []` con 200), **sin contenido** (forma incorrecta),
    **error HTTP** o **bloqueada**. El resumen del escaneo añade
    `empty_manifests` y la tabla marca «200 sin contenido».
+   Los resultados se presentan en una **tabla agrupada** con tres bloques:
+   **200** (responden 2xx), **Error** (4xx/5xx, timeout, DNS/TLS, omitida) y
+   **Otros** (HTML, JSON que no es manifest, bloqueada). Cada fila muestra ruta,
+   código, veredicto, contenido, latencia y detalle; los filtros 200/Error/Otros
+   aíslan un grupo y **↓ CSV** exporta la tabla. La vista **Detalle** conserva
+   las tarjetas con toda la información (manifest, contenido, incidencias).
    Matiz: un catálogo vacío puede ser legítimo (requiere búsqueda, filtros o
    configuración previa); se informa, no se sentencia.
 4. **Prueba los endpoints del addon** (opt-in, cuarto paso) cuando hay un

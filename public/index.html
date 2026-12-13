@@ -220,6 +220,26 @@ details.advanced .advanced-body{padding:0 13px 14px;display:grid;gap:14px}
 .empty{text-align:center;color:var(--muted);font-size:13px;padding:34px 16px;border:1px dashed var(--line-strong);border-radius:11px;background:var(--bg-soft)}
 .empty strong{display:block;color:var(--text-soft);margin-bottom:5px;font-size:13.5px}
 
+/* ---------- Scan table ---------- */
+.table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:11px;background:var(--bg-soft)}
+table.scan{width:100%;border-collapse:collapse;font-size:12px;min-width:760px}
+table.scan caption{text-align:left;padding:12px 14px;font-size:12px;color:var(--muted);border-bottom:1px solid var(--line)}
+table.scan th{
+  text-align:left;font-size:10.5px;font-weight:750;letter-spacing:.08em;text-transform:uppercase;
+  color:var(--muted);padding:10px 12px;border-bottom:1px solid var(--line);white-space:nowrap;background:var(--surface-2)
+}
+table.scan td{padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}
+table.scan tr:last-child td{border-bottom:0}
+table.scan tbody tr:hover{background:rgba(180,247,133,.04)}
+table.scan .url{font-family:var(--mono);font-size:11.5px;min-width:220px}
+table.scan .num{font-family:var(--mono);font-size:11.5px;font-variant-numeric:tabular-nums;white-space:nowrap;color:var(--text-soft)}
+table.scan .center{text-align:center}
+table.scan .status{white-space:nowrap}
+.group-head td{background:var(--surface-2);border-bottom:1px solid var(--line);padding:9px 12px}
+.group-head b{font-size:11.5px;letter-spacing:.02em}
+.group-head .count{color:var(--muted);font-family:var(--mono);margin-left:6px;font-size:11px}
+.empty-row td{color:var(--muted);font-size:11.5px;padding:12px;font-style:italic}
+
 /* ---------- Badges ---------- */
 .badge{
   display:inline-flex;align-items:center;gap:5px;font-size:10.5px;font-weight:750;letter-spacing:.02em;
@@ -441,13 +461,17 @@ details.advanced .advanced-body{padding:0 13px 14px;display:grid;gap:14px}
         <div class="card-head"><span class="step">03</span><h2>Escaneo de rutas</h2><span class="spacer"></span><button class="btn btn-ghost btn-sm" id="srescan" type="button">↻ Escanear de nuevo</button></div>
         <div class="card-body">
           <div class="toolbar">
-            <div class="filter" id="sfilter" role="group" aria-label="Filtrar por veredicto">
+            <div class="filter" id="sfilter" role="group" aria-label="Filtrar por grupo">
               <button type="button" data-filter="all" class="active">Todas</button>
-              <button type="button" data-filter="valid">Válidas</button>
-              <button type="button" data-filter="warn">Con avisos</button>
-              <button type="button" data-filter="bad">Rechazadas</button>
-              <button type="button" data-filter="none">Sin respuesta</button>
+              <button type="button" data-filter="ok200">200</button>
+              <button type="button" data-filter="error">Error</button>
+              <button type="button" data-filter="other">Otros</button>
             </div>
+            <div class="filter" id="sview" role="group" aria-label="Vista" style="margin-left:auto">
+              <button type="button" data-view="table" class="active">▦ Tabla</button>
+              <button type="button" data-view="list">☰ Detalle</button>
+            </div>
+            <button class="btn btn-soft btn-sm" id="scsv" type="button">↓ CSV</button>
           </div>
           <div id="sscan"></div>
         </div>
@@ -687,6 +711,7 @@ modeButtons.forEach(b => b.onclick = () => setMode(b.dataset.mode));
 let smanifest = null;
 let sreport = null;
 let sfilterMode = 'all';
+let sviewMode = 'table';
 
 const DOMAIN_RE = /^(https?:\/\/)?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(?::\d{1,5})?(\/[^\s]*)?$/i;
 
@@ -909,14 +934,23 @@ function renderValidation(validation) {
   box.append(list);
 }
 
+function httpGroup(c) {
+  const status = c.http_status;
+  if (typeof status === 'number' && status >= 200 && status < 300) return 'ok200';
+  if (typeof status === 'number' || c.verdict === 'sin respuesta' || c.verdict === 'omitida') return 'error';
+  return 'other';
+}
+
+function contentLabel(c) {
+  const summary = c.content && c.content.summary;
+  if (!summary || !summary.used) return '—';
+  return summary.with_content ? 'con contenido' : 'vacío';
+}
+
 function filterCandidates(candidates) {
   return candidates.filter(c => {
     if (sfilterMode === 'all') return true;
-    if (sfilterMode === 'valid') return c.verdict === 'válida';
-    if (sfilterMode === 'warn') return c.verdict === 'válida con avisos';
-    if (sfilterMode === 'bad') return c.verdict === 'no es un manifest';
-    if (sfilterMode === 'none') return c.verdict === 'sin respuesta' || c.verdict === 'omitida' || c.verdict === 'bloqueada';
-    return true;
+    return httpGroup(c) === sfilterMode;
   }).slice().sort((a, b) => {
     const order = { 'válida': 0, 'válida con avisos': 1, 'no es un manifest': 2, 'sin respuesta': 3, 'bloqueada': 4, 'omitida': 5 };
     return (order[a.verdict] ?? 9) - (order[b.verdict] ?? 9);
@@ -948,13 +982,17 @@ function renderScan() {
     box.append(notice('warn', 'Ninguna ruta obtuvo respuesta. Si el dominio es real, este servidor puede no tener salida a Internet (pasa en entornos locales). En Railway funciona.'));
   }
 
+  if (sviewMode === 'table') {
+    box.append(buildScanTable(scan.candidates || []));
+    return;
+  }
   const list = document.createElement('div');
   list.className = 'list';
   const visible = filterCandidates(scan.candidates || []);
   if (!visible.length) {
     const empty = document.createElement('div');
     empty.className = 'empty';
-    empty.innerHTML = '<strong>Sin resultados con este filtro</strong>Prueba con «Todas» o cambia el veredicto.';
+    empty.innerHTML = '<strong>Sin resultados con este filtro</strong>Prueba con «Todas» o cambia el grupo.';
     box.append(empty);
     return;
   }
@@ -1065,6 +1103,111 @@ function renderScan() {
     list.append(item);
   }
   box.append(list);
+}
+
+const GROUP_META = {
+  ok200: { title: '200 · responden', tone: 'ok', hint: 'Rutas que devolvieron un manifest válido' },
+  error: { title: 'Error · sin respuesta', tone: 'bad', hint: '4xx/5xx, timeout o DNS/TLS' },
+  other: { title: 'Otros · no es un manifest', tone: 'warn', hint: 'HTML, JSON que no es manifest o bloqueada' }
+};
+
+function buildScanTable(candidates) {
+  const wrap = document.createElement('div');
+  wrap.className = 'table-wrap';
+  const table = document.createElement('table');
+  table.className = 'scan';
+  const caption = document.createElement('caption');
+  const groups = { ok200: [], error: [], other: [] };
+  for (const c of candidates) groups[httpGroup(c)].push(c);
+  const order = { 'válida': 0, 'válida con avisos': 1 };
+  Object.values(groups).forEach(g => g.sort((a, b) => (order[a.verdict] ?? 5) - (order[b.verdict] ?? 5)));
+  caption.textContent = 'Resultados agrupados: ' + groups.ok200.length + ' con 200 · ' + groups.error.length + ' con error · ' + groups.other.length + ' otros.';
+  table.append(caption);
+
+  const thead = document.createElement('thead');
+  const hrow = document.createElement('tr');
+  ['Ruta', 'HTTP', 'Veredicto', 'Contenido', 'Latencia', 'Detalle'].forEach((label, i) => {
+    const th = document.createElement('th');
+    th.textContent = label;
+    if (i === 1 || i === 4) th.className = 'center';
+    hrow.append(th);
+  });
+  thead.append(hrow);
+  table.append(thead);
+
+  const tbody = document.createElement('tbody');
+  const keys = sfilterMode === 'all' ? ['ok200', 'error', 'other'] : [sfilterMode];
+  for (const key of keys) {
+    const meta = GROUP_META[key];
+    const head = document.createElement('tr');
+    head.className = 'group-head';
+    const cell = document.createElement('td');
+    cell.colSpan = 6;
+    const b = document.createElement('b');
+    b.textContent = meta.title;
+    b.style.color = 'var(--' + (meta.tone === 'ok' ? 'ok' : meta.tone === 'bad' ? 'bad' : 'warn') + ')';
+    const count = document.createElement('span');
+    count.className = 'count';
+    count.textContent = '(' + groups[key].length + ') · ' + meta.hint;
+    cell.append(b, count);
+    head.append(cell);
+    tbody.append(head);
+
+    if (!groups[key].length) {
+      const row = document.createElement('tr');
+      row.className = 'empty-row';
+      const td = document.createElement('td');
+      td.colSpan = 6;
+      td.textContent = 'Sin rutas en este grupo.';
+      row.append(td);
+      tbody.append(row);
+      continue;
+    }
+    for (const c of groups[key]) {
+      const tr = document.createElement('tr');
+      const urlTd = document.createElement('td');
+      urlTd.className = 'url';
+      urlTd.textContent = c.url;
+      if (c.final_url && c.final_url !== c.url) {
+        const redir = document.createElement('div');
+        redir.className = 'hint';
+        redir.textContent = '→ ' + c.final_url;
+        urlTd.append(redir);
+      }
+      const statusTd = document.createElement('td');
+      statusTd.className = 'center num';
+      statusTd.textContent = c.http_status ?? '—';
+      const verdictTd = document.createElement('td');
+      verdictTd.className = 'status';
+      verdictTd.append(badge(c.verdict, verdictTone(c.verdict)));
+      const contentTd = document.createElement('td');
+      contentTd.className = 'status';
+      const cs = c.content && c.content.summary;
+      if (cs && cs.used) contentTd.append(badge(cs.with_content ? 'con contenido' : 'vacío', cs.with_content ? 'ok' : 'warn'));
+      else contentTd.textContent = '—';
+      const latTd = document.createElement('td');
+      latTd.className = 'center num';
+      latTd.textContent = typeof c.latency_ms === 'number' ? c.latency_ms + ' ms' : '—';
+      const detailTd = document.createElement('td');
+      detailTd.style.fontSize = '11.5px';
+      detailTd.style.color = 'var(--muted)';
+      detailTd.textContent = c.detail || '';
+      tr.append(urlTd, statusTd, verdictTd, contentTd, latTd, detailTd);
+      tbody.append(tr);
+    }
+  }
+  table.append(tbody);
+  wrap.append(table);
+  return wrap;
+}
+
+function scanCsv(candidates) {
+  const rows = [['url', 'grupo', 'http', 'veredicto', 'contenido', 'latencia_ms', 'detalle']];
+  for (const c of candidates) {
+    rows.push([c.url, httpGroup(c) === 'ok200' ? '200' : httpGroup(c) === 'error' ? 'error' : 'otros',
+               c.http_status ?? '', c.verdict || '', contentLabel(c), c.latency_ms ?? '', c.detail || '']);
+  }
+  return rows.map(r => r.map(v => '"' + String(v).replace(/"/g, '""') + '"').join(',')).join('\n');
 }
 
 function renderContent() {
@@ -1201,6 +1344,17 @@ document.querySelectorAll('#sfilter button').forEach(b => b.onclick = () => {
   document.querySelectorAll('#sfilter button').forEach(x => x.classList.toggle('active', x === b));
   renderScan();
 });
+document.querySelectorAll('#sview button').forEach(b => b.onclick = () => {
+  sviewMode = b.dataset.view;
+  document.querySelectorAll('#sview button').forEach(x => x.classList.toggle('active', x === b));
+  try { localStorage.setItem('apklens.view', sviewMode); } catch (_) {}
+  renderScan();
+});
+$('scsv').onclick = () => {
+  const candidates = (sreport && sreport.scan && sreport.scan.candidates) || [];
+  if (!candidates.length) { toast('warn', 'Nada que exportar', 'Ejecuta un escaneo primero.'); return; }
+  downloadFile('escaneo-stremio.csv', scanCsv(candidates), 'text/csv;charset=utf-8');
+};
 
 async function rescan() {
   const domain = $('sdomain').value.trim();
@@ -1485,6 +1639,13 @@ $('verify').onclick = async () => {
 
 /* ---------------- Boot ---------------- */
 restoreForm();
+try {
+  const savedView = localStorage.getItem('apklens.view');
+  if (savedView === 'list' || savedView === 'table') {
+    sviewMode = savedView;
+    document.querySelectorAll('#sview button').forEach(x => x.classList.toggle('active', x.dataset.view === savedView));
+  }
+} catch (_) {}
 setMode((() => {
   try { return localStorage.getItem('apklens.mode') || 'stremio'; } catch (_) { return 'stremio'; }
 })());
