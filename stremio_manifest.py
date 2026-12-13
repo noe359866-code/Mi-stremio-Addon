@@ -25,11 +25,11 @@ import re
 import time
 import zlib
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import Request, build_opener
 from urllib.error import HTTPError, URLError
 
-from api_probe import ProbeError, ResolveError, _ProbeRedirects, validate_probe_url
+from api_probe import classify_body, ProbeError, ResolveError, _ProbeRedirects, validate_probe_url
 
 MAX_CANDIDATES = 16
 WIDE_CANDIDATES = 40
@@ -121,6 +121,9 @@ def normalize_target(raw):
     lista: usa el formato del host, así que sirve cualquier extensión.
     """
     original = (raw or '').strip().strip('`"\'')
+    markdown = re.fullmatch(r'\[[^\]]*\]\(([^\s]+)\)', original)
+    if markdown:
+        original = markdown.group(1)
     text = _strip_input(original)
     if not text:
         raise ManifestError('Pega un enlace o un dominio, por ejemplo mi-addon.beapup')
@@ -388,13 +391,15 @@ def _manifest_summary(data):
     def clean(value, limit=120):
         return value if isinstance(value, str) else ('' if value is None else str(value))
 
-    resources = [r for r in (_resource_name(x) for x in data.get('resources') or []) if r]
+    raw_resources = data.get('resources')
+    resources = [_resource_name(x) for x in raw_resources if _resource_name(x)] if isinstance(raw_resources, list) else []
+    types = data.get('types') if isinstance(data.get('types'), list) else []
     catalogs = data.get('catalogs') if isinstance(data.get('catalogs'), list) else []
     return {
         'id': clean(data.get('id')),
         'name': clean(data.get('name')),
         'version': clean(data.get('version')),
-        'types': [t for t in data.get('types') or [] if isinstance(t, str)][:8],
+        'types': [t for t in types if isinstance(t, str)][:8],
         'resources': resources[:8],
         'catalogs': len(catalogs),
     }
@@ -450,15 +455,15 @@ def _base_result(url):
             'content_type': '', 'detail': '', 'valid': False, 'manifest': None, 'issues': []}
 
 
-def check_manifest_url(url):
+def check_manifest_url(url, *, inspect=False):
     """Sondea una URL y clasifica si responde como manifest de Stremio (con latencia)."""
     started = time.monotonic()
-    result = _check(url)
+    result = _check(url, inspect=inspect)
     result['latency_ms'] = max(0, int((time.monotonic() - started) * 1000))
     return result
 
 
-def _check(url):
+def _check(url, *, inspect=False):
     result = _base_result(url)
     if '[oculto]' in url:
         result.update(verdict='bloqueada', detail='Ruta redactada; no se puede sondear.')
@@ -500,6 +505,12 @@ def _check(url):
     head = body[:4096].lstrip(b'\xef\xbb\xbf \t\r\n')
     stripped = body.lstrip(b'\xef\xbb\xbf \t\r\n')
     looks_json = 'json' in content_type.lower() or stripped.startswith((b'{', b'['))
+    if inspect and not looks_json:
+        kind, description = classify_body(content_type, body)
+        if 'application/vnd.android.package-archive' in content_type.lower():
+            kind, description = 'APK', 'Paquete Android según el servidor. Puedes analizarlo en la pestaña APK.'
+        result.update(kind=kind, verdict=kind, detail=description or content_type or 'Tipo desconocido')
+        return result
     if not looks_json:
         result['verdict'] = 'no es un manifest'
         result['detail'] = ('responde HTML (posible página web o login)' if b'<html' in head.lower()
@@ -508,9 +519,18 @@ def _check(url):
         return result
     try:
         data = json.loads(stripped.decode('utf-8', 'replace'), strict=False)
-    except ValueError:
+    except (ValueError, RecursionError):
+        if inspect:
+            result.update(kind='JSON ilegible', verdict='JSON ilegible', detail='JSON incompleto o no válido en la muestra de 256 KB.')
+            return result
         result['verdict'] = 'no es un manifest'
         result['detail'] = 'el cuerpo dice ser JSON pero no se puede leer.'
+        return result
+    if inspect:
+        result['kind'] = 'JSON'
+    if inspect and not isinstance(data, dict):
+        detail = f'Lista de {len(data)} elementos' if isinstance(data, list) else 'Valor JSON'
+        result.update(verdict='JSON', detail=detail)
         return result
     if not isinstance(data, dict):
         result['verdict'] = 'no es un manifest'
@@ -518,6 +538,17 @@ def _check(url):
         return result
 
     validation = validate_manifest(data)
+    if inspect and not validation['valid']:
+        # Un JSON arbitrario no debe aparecer íntegro en el informe.
+        detail = f'Objeto de {len(data)} campos. No es un manifest válido.'
+        version = data.get('version')
+        if isinstance(version, str) and len(version) <= 40 and VERSION_RE.fullmatch(version):
+            result['version'] = version
+        if 'resources' in data or 'catalogs' in data:
+            missing = [c['name'] for c in validation['checks'] if c['required'] and not c['ok']]
+            detail += ' Revisa: ' + ', '.join(missing) + '.'
+        result.update(verdict='JSON', detail=detail)
+        return result
     result['valid'] = validation['valid']
     result['issues'] = list(result.get('issues') or []) + validation['issues']
     result['checks'] = validation['checks']
@@ -781,6 +812,128 @@ def _content_result(check):
         return result
     result.update(verdict='con contenido', content=True, detail='%d stream(s) disponibles' % len(streams))
     return result
+
+
+MAX_CATALOG_URLS = 100
+
+
+def catalog_variants(url, manifest, limit):
+    """Rutas del protocolo publicadas por el addon, sin adivinar configuraciones."""
+    if not any(_resource_name(r) == 'catalog' for r in manifest['resources']):
+        return []
+    base = url.rsplit('/', 1)[0]
+    checks = {}
+    for cat in manifest.get('catalogs', []):
+        if not isinstance(cat, dict):
+            continue
+        kind, cid = cat.get('type'), cat.get('id')
+        if not all(isinstance(s, str) and s not in ('.', '..') and CATALOG_ID_RE.fullmatch(s)
+                   for s in (kind, cid)) or kind not in manifest['types']:
+            continue
+        path = f'{base}/catalog/{kind}/{cid}'
+        extras = cat.get('extra', [])
+        if not isinstance(extras, list) or not all(isinstance(e, dict) for e in extras):
+            continue
+        required = [e for e in extras if e.get('isRequired')]
+        if len(required) > 1:
+            continue
+        if not required:
+            checks[path + '.json'] = cid
+            if len(checks) >= limit:
+                break
+        for extra in required or extras:
+            name, options = extra.get('name'), extra.get('options')
+            if not isinstance(name, str) or not re.fullmatch(r'[\w-]{1,40}', name) or not isinstance(options, list):
+                continue
+            for value in options:
+                if not isinstance(value, str) or not 0 < len(value) <= 120:
+                    continue
+                route = f'{path}/{quote(name)}={quote(value, safe="")}.json'
+                checks[route] = f'{cid} · {name}: {value}'
+                if len(checks) >= limit:
+                    break
+            if len(checks) >= limit:
+                break
+        if len(checks) >= limit:
+            break
+    return [{'url': route, 'kind': 'catalog', 'label': label} for route, label in checks.items()]
+
+
+def inspection_url(raw):
+    """Preserva rutas y consultas HTTP; solo transforma formatos propios de Stremio."""
+    text = raw.strip().strip('`"<>')
+    markdown = re.fullmatch(r'\[[^\]]*\]\((\S+)\)', text)
+    if markdown:
+        text = markdown.group(1)
+    if not text or len(text) > 4096 or re.search(r'[\s\x00-\x1f\\]', text):
+        raise ManifestError('Pega una URL de hasta 4096 caracteres, sin espacios.')
+    bare = not re.match(r'^[a-zA-Z][a-zA-Z0-9+.-]*://', text)
+    if bare:
+        text = 'https://' + text.removeprefix('//')
+    parts = urlsplit(text)
+    if parts.hostname == 'web.stremio.com':
+        params = parse_qs(parts.fragment.partition('?')[2] or parts.query)
+        if params.get('addon'):
+            parts = urlsplit(params['addon'][0])
+    installation = parts.scheme == 'stremio'
+    if installation:
+        parts = parts._replace(scheme='https')
+    if parts.scheme not in ('http', 'https') or not parts.hostname or parts.username is not None:
+        raise ManifestError('Usa un enlace HTTP, HTTPS o stremio:// público sin credenciales.')
+    host = parts.hostname.encode('idna').decode('ascii')
+    if ':' in host:
+        host = '[' + host + ']'
+    authority = host if parts.port is None else f'{host}:{parts.port}'
+    path = parts.path
+    if not parts.query and not path.rstrip('/') and (bare or installation):
+        path = '/manifest.json'
+    elif not parts.query and path.rstrip('/').endswith('/configure'):
+        path = path.rstrip('/').removesuffix('/configure') + '/manifest.json'
+    return parts._replace(netloc=authority, path=quote(path, safe="/%:;@!$&'()*+,=-"),
+                          query=quote(parts.query, safe="/%:;@!$&'()*+,=?[]"), fragment='').geturl()
+
+
+def _inspect_link(url):
+    result = check_manifest_url(url, inspect=True)
+    for key in ('url', 'final_url'):
+        if result.get(key):
+            result[key] = result[key].split('?', 1)[0].split('#', 1)[0]
+    if result['http_status'] and result['http_status'] >= 400:
+        result['verdict'] = 'error HTTP'
+    return result
+
+
+def inspect_addon(raw, limit=MAX_CATALOG_URLS):
+    if type(limit) is not int or not 1 <= limit <= MAX_CATALOG_URLS:
+        raise ManifestError('El límite debe ser un entero entre 1 y 100.')
+    url = inspection_url(raw)
+    result = _inspect_link(url)
+    rows = [result]
+    parts = urlsplit(url)
+    # Una URL base de instalación puede ser una página o un directorio vacío.
+    if (not result['valid'] and not parts.query and parts.path != '/manifest.json'
+            and '.' not in parts.path.rstrip('/').rsplit('/', 1)[-1]
+            and (result.get('kind') == 'HTML' or result['http_status'] == 404)):
+        candidate = _inspect_link(url.rstrip('/') + '/manifest.json')
+        rows.append(candidate)
+        if candidate['valid']:
+            result = candidate
+    base = result.get('final_url', result['url'])
+    if not urlsplit(base).path:
+        base += '/'
+    checks = catalog_variants(base, result['manifest_obj'], limit) if result['valid'] else []
+    deadline = time.monotonic() + TOTAL_BUDGET
+    # Lotes pequeños: no lanzar más consultas tras una limitación del servidor.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for i in range(0, len(checks), 4):
+            batch = list(pool.map(_content_result, checks[i:i + 4]))
+            rows.extend(batch)
+            if time.monotonic() >= deadline or any(r['http_status'] == 429 for r in batch):
+                for check in checks[i + 4:]:
+                    rows.append(dict(check, http_status=None, verdict='omitida',
+                                     detail='Límite de tiempo o HTTP 429.'))
+                break
+    return {'candidates': rows, 'limit': limit, 'generated': len(checks)}
 
 
 def check_manifest_content(manifest_url, manifest):

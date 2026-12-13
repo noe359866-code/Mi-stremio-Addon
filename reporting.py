@@ -8,6 +8,10 @@ from known_domains import classify
 from urllib.parse import urlsplit
 
 SENSITIVE_PERMISSIONS = {
+    'READ_MEDIA_IMAGES': 'Lectura de imágenes', 'READ_MEDIA_VIDEO': 'Lectura de vídeos',
+    'READ_MEDIA_AUDIO': 'Lectura de audio', 'READ_CALENDAR': 'Lectura del calendario',
+    'ACCESS_COARSE_LOCATION': 'Ubicación aproximada', 'BODY_SENSORS': 'Sensores corporales',
+    'BLUETOOTH_SCAN': 'Búsqueda de dispositivos cercanos', 'READ_PHONE_STATE': 'Estado del teléfono',
     'READ_CONTACTS': 'Lectura de contactos', 'READ_SMS': 'Lectura de mensajes',
     'SEND_SMS': 'Envío de mensajes', 'RECORD_AUDIO': 'Acceso al micrófono',
     'CAMERA': 'Acceso a cámara', 'ACCESS_FINE_LOCATION': 'Ubicación precisa',
@@ -98,8 +102,17 @@ def enrich(result):
         known = classify(d['host'])
         if known:
             result['sdks'].append({'host': d['host'], 'sdk': known['sdk'], 'category': known['category'], 'url_count': d['url_count']})
-    result['permission_details'] = [{'name': p, 'sensitive': p.rsplit('.', 1)[-1] in SENSITIVE_PERMISSIONS,
-        'description': SENSITIVE_PERMISSIONS.get(p.rsplit('.', 1)[-1], 'Permiso encontrado; verificar uso y declaración.')} for p in result['permissions']]
+    manifest = result.get('manifest') or {}
+    declared = set(manifest.get('permissions_declared', []))
+    result['permissions'] = sorted(set(result['permissions']) | declared)
+    result['permission_details'] = []
+    for permission in result['permissions']:
+        key = permission.removeprefix('android.permission.')
+        description = SENSITIVE_PERMISSIONS.get(key) if permission.startswith('android.permission.') else None
+        result['permission_details'].append({
+            'name': permission, 'sensitive': bool(description),
+            'declared': permission in declared if manifest else None,
+            'description': description or 'Verificar uso y declaración.'})
     findings = []
     for item in result['urls']:
         if item['transport'] == 'Sin TLS':
@@ -112,14 +125,16 @@ def enrich(result):
     result['findings'] = findings
     result['api_candidates'] = recommend_apis(result['urls'])
     result['schema_version'] = '3.0'
-    manifest = result.get('manifest') or {}
     components = manifest.get('components', [])
     result['summary'] = {'urls': len(result['urls']), 'domains': len(domains),
         'possible_apis': len(result['api_candidates']),
         'without_tls': sum(u['transport'] == 'Sin TLS' for u in result['urls']),
         'possible_secrets': len(result['secrets']),
         'sensitive_permissions': sum(p['sensitive'] for p in result['permission_details']),
-        'declared_permissions': len(manifest.get('permissions_declared', [])),
+        'declared_permissions': len(declared),
+        'declared_sensitive': sum(1 for p in result['permission_details'] if p['declared'] and p['sensitive']),
+        'review_count': sum(f['priority'] == 'Revisar' for f in findings),
+        'dex_classes': sum(d['classes'] for d in result.get('dex', [])),
         'components': len(components),
         'deep_links': len(manifest.get('deep_links', [])),
         'exported_components': sum(c.get('exported') == 'true' for c in components),
@@ -169,7 +184,7 @@ def write_reports(result, directory):
     sections.append('<h2 id="review">7. Elementos a revisar (no vulnerabilidades confirmadas)</h2>' + table(['Tipo', 'Evidencia redactada', 'Origen', 'Recomendación'], [(f['type'], f['evidence'], '\n'.join(f['files']), f['recommendation']) for f in result['findings']]))
     sections.append('<h2 id="domains">8. Dominios</h2>' + table(['Dominio', 'URLs', 'Categorías', 'Archivos'], [(d['host'], d['url_count'], ', '.join(d['categories']), '\n'.join(d['files'])) for d in result['domains']]))
     sections.append('<h2 id="urls">9. Conexiones por dominio</h2>' + table(['Categoría', 'URL redactada', 'Transporte', 'Archivos'], [(u['category'], u['url'], u['transport'], '\n'.join(u['files'])) for u in sorted(result['urls'], key=lambda u:(u['host'], u['category'], u['url']))]))
-    sections.append('<h2 id="permissions">10. Permisos encontrados</h2><p>La presencia de una cadena no confirma que el permiso esté declarado o se use. La lista de permisos sensibles no es exhaustiva.</p>' + table(['Permiso', 'Atención', 'Descripción'], [(p['name'], 'Sensible' if p['sensitive'] else 'Contextual', p['description']) for p in result['permission_details']]))
+    sections.append('<h2 id="permissions">10. Permisos encontrados</h2><p>La presencia de una cadena no confirma que el permiso esté declarado o se use. La lista de permisos sensibles no es exhaustiva.</p>' + table(['Permiso', 'Declarado', 'Atención', 'Descripción'], [(p['name'], {True: 'Sí', False: 'No', None: 'Sin confirmar'}[p['declared']], 'Sensible' if p['sensitive'] else 'Contextual', p['description']) for p in result['permission_details']]))
     sections.append('<h2 id="coverage">11. Cobertura y límites</h2><p>'+esc(result['limitations'])+'</p><p>Archivos analizados: '+esc(result['files_scanned'])+' / '+esc(result['files_total'])+'</p><ul>'+''.join('<li>'+esc(w)+'</li>' for w in result['warnings'])+'</ul>')
     page = '''<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><title>APK Lens · Reporte</title><style>body{font:14px system-ui;background:#0c121b;color:#dde6f0;max-width:1300px;margin:auto;padding:30px}h1,h2{color:#b4f785}h2{margin-top:40px}p{line-height:1.7}nav{display:flex;gap:20px;flex-wrap:wrap}a{color:#b4f785}table{width:100%;border-collapse:collapse;background:#131d29}th,td{text-align:left;padding:12px;border:1px solid #304052;white-space:pre-wrap;overflow-wrap:anywhere;max-width:450px}th{background:#203046}.scroll{overflow:auto}code{overflow-wrap:anywhere}</style><h1>APK Lens · Reporte de inspección</h1><p>Análisis estático · No ejecuta la app · No verifica endpoints en la red</p><nav><a href="#summary">Resumen</a><a href="#manifest">Manifiesto</a><a href="#components">Componentes</a><a href="#signature">Firma</a><a href="#apis">APIs candidatas</a><a href="#sdks">SDKs</a><a href="#review">Revisión</a><a href="#domains">Dominios</a><a href="#urls">Conexiones</a><a href="#permissions">Permisos</a><a href="#coverage">Cobertura</a></nav>'''
     page += '<p>SHA-256: <code>'+esc(result['sha256'])+'</code></p>' + ''.join(sections) + '</html>'

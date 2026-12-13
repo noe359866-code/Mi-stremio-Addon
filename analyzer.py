@@ -91,6 +91,35 @@ def _scan_secrets(text, filename, secrets):
                 return
 
 
+def _inventory(entries):
+    """Resumen del directorio ZIP (incluye archivos omitidos en el escaneo)."""
+    groups = {}
+    native = {}
+    for entry in entries:
+        name = entry.filename
+        library = re.fullmatch(r'lib/([A-Za-z0-9_-]{1,32})/[^/]+\.so', name)
+        if library:
+            abi = native.setdefault(library[1], {'count': 0, 'bytes': 0})
+            abi['count'] += 1
+            abi['bytes'] += entry.file_size
+            category = 'Bibliotecas nativas'
+        elif DEX_NAME.search(name):
+            category = 'Código DEX'
+        elif name.startswith('assets/'):
+            category = 'Assets'
+        elif name.startswith('res/') or name == 'resources.arsc':
+            category = 'Recursos Android'
+        else:
+            category = 'Otros archivos'
+        group = groups.setdefault(category, {'count': 0, 'bytes': 0})
+        group['count'] += 1
+        group['bytes'] += entry.file_size
+    largest = sorted(entries, key=lambda entry: entry.file_size, reverse=True)[:10]
+    return {'groups': groups, 'native': native,
+            'expanded_bytes': sum(e.file_size for e in entries),
+            'largest': [{'file': e.filename[:200], 'bytes': e.file_size} for e in largest]}
+
+
 def analyze(blob, filename):
     if len(blob) > MAX_UPLOAD:
         raise ValueError('El archivo supera el límite de 80 MB.')
@@ -102,6 +131,7 @@ def analyze(blob, filename):
         entries = archive.infolist()
         if len(entries) > 20000 or sum(e.file_size for e in entries) > MAX_EXPANDED:
             raise ValueError('El APK supera los límites de descompresión segura.')
+        entries = [e for e in entries if not e.is_dir()]
         if 'AndroidManifest.xml' not in archive.namelist():
             raise ValueError('No se encontró AndroidManifest.xml. Selecciona un APK.')
         urls, permissions, secrets, warnings = {}, set(), [], []
@@ -109,9 +139,8 @@ def analyze(blob, filename):
         network_security = None
         has_sf, has_jar_cert = False, False
         scanned = 0
-        for entry in entries:
-            if entry.is_dir():
-                continue
+        # Procesar primero el manifiesto incluso si se alcanza el límite de hallazgos.
+        for entry in sorted(entries, key=lambda e: e.filename != 'AndroidManifest.xml'):
             if entry.file_size > MAX_ENTRY or entry.flag_bits & 1:
                 warnings.append('Archivo omitido por tamaño o cifrado: ' + entry.filename[:200])
                 continue
@@ -182,6 +211,7 @@ def analyze(blob, filename):
         signature = {'v1': has_sf and has_jar_cert, 'v2': schemes['v2'], 'v3': schemes['v3'],
                      'block_ids': schemes['block_ids'], 'certificates': certificates}
         return enrich({'filename': filename, 'sha256': hashlib.sha256(blob).hexdigest(), 'size': len(blob),
+                'inventory': _inventory(entries),
                 'files_total': len(entries), 'files_scanned': scanned,
                 'urls': sorted(urls.values(), key=lambda x: x['url']), 'permissions': sorted(permissions),
                 'secrets': secrets, 'warnings': warnings,

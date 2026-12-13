@@ -10,6 +10,47 @@ python server.py
 
 Abre el puerto 3000. Para pruebas: `python -m unittest discover -s tests -v`.
 
+## Analizar un enlace público
+
+En **Enlaces y Stremio** pega un enlace y pulsa Enter. Se consulta la URL HTTP(S)
+y se identifica la respuesta (HTML, JSON, XML, HLS, DASH, vídeo u otro contenido)
+a partir de una muestra de hasta 256 KB. El informe agrupa por código HTTP y
+muestra la latencia. No se interpreta una página web como si fuera un addon.
+Un JSON común puede mostrar una versión semántica si incluye `version`.
+
+- Un dominio sin esquema ni ruta se interpreta como `https://dominio/manifest.json`.
+- Para enlaces de configuración que terminan en `/configure`, se usa el
+  `manifest.json` correspondiente. En rutas sin extensión ni consulta que devuelven
+  HTML o 404 también se comprueba el `manifest.json` bajo esa ruta.
+- Las consultas se envían al servidor de destino y se omiten en la URL del
+  resultado. No pegues enlaces privados ni con credenciales. El manifest de
+  un addon válido se devuelve completo, así que revísalo antes de compartirlo.
+- Un enlace que termina en `.apk` abre el análisis de Android. También puedes
+  usar **Analizar APK** para subir un archivo o pegar la URL pública HTTPS
+  de descarga (puerto estándar, máximo 80 MB). `POST /api/analyze-url` recibe
+  `{"url":"https://ejemplo.org/app.apk"}` y devuelve el mismo informe que una
+  subida. No se contactan automáticamente las URLs encontradas en el APK.
+- El resumen de Android separa permisos declarados de referencias encontradas
+  en cadenas. **Archivos y DEX** muestra tamaños por categoría, arquitecturas
+  de bibliotecas nativas y los diez archivos más grandes del directorio ZIP,
+  incluidos los omitidos por el escaneo. Los tamaños son sin comprimir.
+
+### Enlaces de Stremio
+
+Pega la URL de `manifest.json` y pulsa **Analizar enlace** o Enter. La versión,
+nombre, ID, recursos y tipos vienen del JSON remoto, no del generador manual.
+El límite (1–100, por defecto 100) cuenta URLs de catálogo adicionales al
+manifest. Se usan los catálogos y las opciones de filtro declaradas, sin
+inventar configuraciones ni búsquedas. Un addon que solo declara `stream`
+puede producir únicamente la fila del manifest. Usa solo addons autorizados.
+
+`POST /api/stremio` con `{"domain":"https://addon.example/manifest.json",
+"scan":true,"inspect":true,"limit":100}` devuelve `candidates` (primero el
+enlace inicial), `generated` y `limit`. Se procesan lotes de cuatro y se omiten los
+lotes pendientes tras un HTTP 429 o al alcanzar el presupuesto de tiempo.
+El CSV de esta vista exporta el grupo seleccionado. El generador anterior
+sigue disponible en **Opciones avanzadas**.
+
 ## Funciones
 
 - Subida y arrastre de un APK (máximo 80 MB).
@@ -47,7 +88,7 @@ El servidor funciona tal cual en Railway (o en cualquier PaaS que inyecte
 4. En **Settings → Networking → Generate Domain** obtienes la URL pública.
    Comprueba `https://tu-proyecto.up.railway.app/healthz`:
    `{"ok": true, "app": "apk-lens", "port": …, "public_dir": true}`.
-5. En la web, pestaña **Manifest Stremio**, pega tu dominio y lanza el escaneo.
+5. En la web, pestaña **Enlaces y Stremio**, pega tu dominio y lanza el escaneo.
 
 ### Si ves 502 Bad Gateway
 
@@ -197,13 +238,11 @@ Flujo pensado para pegar **solo el enlace**:
   `stremio://mi-addon.com/manifest.json` o un enlace de Stremio Web
   (`web.stremio.com/#/addons?addon=…`). **No hay lista de TLD**: cualquier
   extensión vale porque se valida el formato del host, no el sufijo.
-- Al pegar el enlace solo se **previsualiza** (host, extensión, ruta y qué rutas
-  se probarían). **No se hace ninguna petición** hasta que pulses
-  **⚡ Escanear enlace** o marques «Escanear el enlace al generar».
-- Mientras no escanees, el resultado dice **«sin escanear»** y el manifest se
-  genera y valida igualmente (sin red).
+- Pegar el enlace no contacta al destino. **Analizar enlace** o Enter inicia la
+  consulta. Para trabajar sin red, abre **Opciones avanzadas**
+  y pulsa **Generar manifest** con el escaneo desmarcado.
 
-La pestaña **Manifest Stremio** del servidor web hace:
+El panel opcional **Opciones avanzadas** permite lo siguiente:
 
 1. **Genera** un `manifest.json` de Stremio coherente para el enlace que pegues
    (`id`, `version`, `name`, `resources`, `types`, `catalogs`, `idPrefixes`,
@@ -235,10 +274,8 @@ La pestaña **Manifest Stremio** del servidor web hace:
    **vacío** (`metas: []` con 200), **sin contenido** (forma incorrecta),
    **error HTTP** o **bloqueada**. El resumen del escaneo añade
    `empty_manifests` y la tabla marca «200 sin contenido».
-   Los resultados se presentan en una **tabla agrupada** con tres bloques:
-   **200** (responden 2xx), **Error** (4xx/5xx, timeout, DNS/TLS, omitida) y
-   **Otros** (HTML, JSON que no es manifest, bloqueada). Cada fila muestra ruta,
-   código, veredicto, contenido, latencia y detalle; los filtros 200/Error/Otros
+   Los resultados se agrupan por **código HTTP exacto** (200, 403, 404, etc.),
+   con grupos separados para rutas sin respuesta u omitidas. Los filtros
    aíslan un grupo y **↓ CSV** exporta la tabla. La vista **Detalle** conserva
    las tarjetas con toda la información (manifest, contenido, incidencias).
    Matiz: un catálogo vacío puede ser legítimo (requiere búsqueda, filtros o
