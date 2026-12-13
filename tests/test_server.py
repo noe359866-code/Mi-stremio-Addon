@@ -34,3 +34,11 @@ class ServerTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class StremioOptInTests(unittest.TestCase):
+    def test_build_report_defaults_off_in_server(self):
+        import inspect
+        import server
+        src = inspect.getsource(server.Handler._stremio)
+        self.assertIn("scan=payload.get('scan') is True", src)

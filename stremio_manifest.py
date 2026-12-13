@@ -29,7 +29,7 @@ from urllib.parse import quote, urlsplit
 from urllib.request import Request, build_opener
 from urllib.error import HTTPError, URLError
 
-from api_probe import ProbeError, _ProbeRedirects, validate_probe_url
+from api_probe import ProbeError, ResolveError, _ProbeRedirects, validate_probe_url
 
 MAX_CANDIDATES = 16
 WIDE_CANDIDATES = 40
@@ -100,39 +100,73 @@ class ManifestError(ValueError):
 # Normalización del dominio
 # --------------------------------------------------------------------------
 
+STREMIO_SCHEMES = ('stremio',)
+
+
+def _strip_input(text):
+    """Limpia lo que el usuario pega: enlaces de instalación, markdown, espacios."""
+    text = (text or '').strip().strip('`"\'')
+    if text.startswith('<') and text.endswith('>'):
+        text = text[1:-1]
+    text = text.split()[0] if text.split() else text  # "url texto extra" → url
+    return text.strip()
+
+
 def normalize_target(raw):
-    """Acepta ``ejemplo.com``, ``https://ejemplo.com/`` o una URL de manifest."""
-    text = (raw or '').strip()
+    """Acepta solo un enlace o dominio, de cualquier TLD.
+
+    Entiende ``ejemplo.com``, ``mi-addon.beapup``, ``https://x.cc/stremio``,
+    ``stremio://x.com/manifest.json`` y enlaces pegados desde Stremio
+    (``https://web.stremio.com/#/addons?addon=…``). No valida el TLD contra una
+    lista: usa el formato del host, así que sirve cualquier extensión.
+    """
+    original = (raw or '').strip().strip('`"\'')
+    text = _strip_input(original)
     if not text:
-        raise ManifestError('Escribe un dominio o una URL, por ejemplo ejemplo.com')
+        raise ManifestError('Pega un enlace o un dominio, por ejemplo mi-addon.beapup')
     if len(text) > 500:
-        raise ManifestError('El dominio o la URL es demasiado largo.')
-    if any(ch.isspace() or ord(ch) < 32 for ch in text):
-        raise ManifestError('El dominio contiene espacios o caracteres de control.')
-    if '://' not in text:
+        raise ManifestError('El enlace es demasiado largo.')
+    # "url y algo de texto": se queda la URL. Si lo que sigue parece parte de la
+    # propia URL (lleva ruta), se rechaza en vez de adivinar.
+    pieces = [part for part in original.replace(chr(9), " ").replace(chr(10), " ").split(" ") if part]
+    if len(pieces) > 1:
+        raise ManifestError('El enlace contiene espacios o saltos de línea; quita lo que sobra.')
+    text = pieces[0] if pieces else text
+    if any(ord(ch) < 32 for ch in text):
+        raise ManifestError('El enlace contiene caracteres de control.')
+    # Enlaces que genera Stremio Web: #/addons?addon=https%3A%2F%2F…
+    if 'addon=' in text and 'web.stremio.com' in text:
+        from urllib.parse import parse_qs
+        found = re.search(r'[?&#]addon=([^&\s]+)', text)
+        if not found:
+            raise ManifestError('Ese enlace de Stremio Web no incluye la URL del addon.')
+        text = parse_qs('addon=' + found.group(1)).get('addon', [found.group(1)])[0]
+    if text.lower().startswith('stremio://'):
+        text = 'https://' + text[len('stremio://'):]
+    elif '://' not in text:
         text = 'https://' + text
     parts = urlsplit(text)
     if parts.scheme not in ('http', 'https'):
-        raise ManifestError('Solo se admiten dominios http o https.')
+        raise ManifestError('Solo se admiten enlaces http, https o stremio://.')
     if parts.username or parts.password:
-        raise ManifestError('No incluyas usuario ni contraseña en la URL.')
+        raise ManifestError('No incluyas usuario ni contraseña en el enlace.')
     host = (parts.hostname or '').lower().strip('.')
     if not host or not HOST_RE.match(host):
-        raise ManifestError('El dominio no tiene un formato válido (sin rutas raras ni caracteres especiales).')
+        raise ManifestError('El enlace no tiene un host válido (sin rutas raras ni caracteres especiales).')
     try:
         port = parts.port
     except ValueError:
-        raise ManifestError('El puerto de la URL no es válido.')
+        raise ManifestError('El puerto del enlace no es válido.')
     netloc = host if port is None else '%s:%d' % (host, port)
     path = (parts.path or '').rstrip('/')
     if path and not re.match(r'^[A-Za-z0-9._~%!$&()*+,;=:@/-]{1,200}$', path):
-        raise ManifestError('La ruta de la URL contiene caracteres no admitidos.')
+        raise ManifestError('La ruta del enlace contiene caracteres no admitidos.')
     is_manifest = path.lower().endswith('.json')
     base = '%s://%s%s' % (parts.scheme, netloc, path)
     segments = [seg for seg in path.split('/') if seg]
     return {'input': raw.strip(), 'scheme': parts.scheme, 'host': host,
             'netloc': netloc, 'path': path, 'url': base, 'is_manifest': is_manifest,
-            'segments': segments}
+            'segments': segments, 'tld': host.rsplit('.', 1)[-1] if '.' in host else ''}
 
 
 def manifest_url_for(target):
@@ -431,6 +465,10 @@ def _check(url):
         return result
     try:
         validate_probe_url(url)
+    except ResolveError as exc:
+        result.update(verdict='sin respuesta',
+                      detail='El dominio no resuelve por DNS: %s' % exc)
+        return result
     except ProbeError as exc:
         result.update(verdict='bloqueada', detail=str(exc))
         return result
@@ -540,6 +578,9 @@ def check_endpoint(entry):
     started = time.monotonic()
     try:
         validate_probe_url(entry['url'])
+    except ResolveError as exc:
+        result.update(verdict='sin respuesta', detail='Dominio sin DNS: %s' % exc)
+        return result
     except ProbeError as exc:
         result.update(verdict='bloqueada', detail=str(exc))
         return result
@@ -680,6 +721,9 @@ def _content_result(check):
     started = time.monotonic()
     try:
         validate_probe_url(check['url'])
+    except ResolveError as exc:
+        result.update(verdict='sin respuesta', detail='Dominio sin DNS: %s' % exc)
+        return result
     except ProbeError as exc:
         result.update(verdict='bloqueada', detail=str(exc))
         return result
@@ -928,7 +972,7 @@ def install_links(manifest_url):
     }
 
 
-def build_report(raw, options=None, scan=True, extra_routes=None, endpoints=False, mode='auto'):
+def build_report(raw, options=None, scan=False, extra_routes=None, endpoints=False, mode='auto'):
     """Escaneo del dominio (opt-in) + manifest generado + validación."""
     target = normalize_target(raw)
     if scan:
@@ -936,7 +980,8 @@ def build_report(raw, options=None, scan=True, extra_routes=None, endpoints=Fals
     else:
         report = {'candidates': [], 'summary': {'probed': 0, 'valid': 0, 'rejected': 0,
                                                'no_answer': 0, 'blocked': 0,
-                                               'note': 'Escaneo desactivado; solo se generó el manifest.'},
+                                               'note': ('Escaneo desactivado: solo se generó el manifest y no se '
+                                                        'hizo ninguna petición. Pulsa «Escanear enlace» para comprobarlo.')},
                   'install': install_links(manifest_url_for(target))}
     manifest = generate_manifest(target, options)
     validation = validate_manifest(manifest)

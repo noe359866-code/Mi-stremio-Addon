@@ -96,7 +96,7 @@ Detalles que importan en producción:
 - **`$PORT`**: `server.py` escucha en `0.0.0.0:$PORT` (por defecto 3000 en local)
   y activa `daemon_threads` para no colgar el contenedor al reiniciar.
 - **Healthcheck**: `GET /healthz` responde `{"ok":true}` sin tocar red.
-- **Escaneo**: 16 rutas (normal) o hasta 40 (amplia) en paralelo (8 hilos), 8 s
+- **Escaneo (siempre opt-in)**: 16 rutas (normal) o hasta 40 (amplia) en paralelo (8 hilos), 8 s
   por petición y 70 s de presupuesto total. `POST /api/stremio/scan` usará la red
   del contenedor. En modo amplio cada escaneo hace más peticiones salientes.
 - **Límite de peticiones**: 30/minuto por IP. Ajusta `RATE_LIMIT` (por ejemplo
@@ -191,10 +191,21 @@ La cadena código → MediaFire → APK está cubierta con respuestas simuladas.
 
 ## Generador y escáner de manifest de Stremio (web)
 
-La pestaña **Manifest Stremio** del servidor web (botón superior) hace dos cosas
-en un solo paso:
+Flujo pensado para pegar **solo el enlace**:
 
-1. **Genera** un `manifest.json` de Stremio coherente para el dominio que pegues
+- Acepta `mi-addon.beapup`, `pelis.cc/stremio`, `https://x.xyz/addon`,
+  `stremio://mi-addon.com/manifest.json` o un enlace de Stremio Web
+  (`web.stremio.com/#/addons?addon=…`). **No hay lista de TLD**: cualquier
+  extensión vale porque se valida el formato del host, no el sufijo.
+- Al pegar el enlace solo se **previsualiza** (host, extensión, ruta y qué rutas
+  se probarían). **No se hace ninguna petición** hasta que pulses
+  **⚡ Escanear enlace** o marques «Escanear el enlace al generar».
+- Mientras no escanees, el resultado dice **«sin escanear»** y el manifest se
+  genera y valida igualmente (sin red).
+
+La pestaña **Manifest Stremio** del servidor web hace:
+
+1. **Genera** un `manifest.json` de Stremio coherente para el enlace que pegues
    (`id`, `version`, `name`, `resources`, `types`, `catalogs`, `idPrefixes`,
    `logo`, `behaviorHints.configurable`…). El `id` se deriva del dominio
    (`addon.ejemplo.com` → `com.ejemplo.addon`) y puedes ajustar nombre, versión,

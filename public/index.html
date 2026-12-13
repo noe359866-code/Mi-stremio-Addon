@@ -98,6 +98,7 @@ code{font-family:var(--mono);font-size:.92em;background:var(--surface-2);border:
 .input::placeholder{color:#5f7185}
 .input:hover{border-color:#3a4c61}
 .input:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(180,247,133,.14)}
+.input-lg{font-size:14.5px;padding:14px 15px;font-family:var(--mono)}
 .input[aria-invalid="true"]{border-color:var(--bad);box-shadow:0 0 0 3px rgba(255,143,143,.12)}
 textarea.input{resize:vertical;min-height:74px;font-family:var(--mono);font-size:12.5px}
 .chips{display:flex;flex-wrap:wrap;gap:7px}
@@ -331,10 +332,12 @@ table.scan .status{white-space:nowrap}
         <div class="card-body">
           <form id="sform" novalidate class="stack">
             <label class="field">
-              <span>Dominio o URL del manifest</span>
-              <input class="input" id="sdomain" type="text" inputmode="url" autocomplete="off" spellcheck="false"
-                     placeholder="addon.ejemplo.com  ·  https://addon.ejemplo.com/stremio" aria-describedby="sdomain-hint">
-              <p class="hint" id="sdomain-hint">Sin ruta se prueban las rutas habituales. Con <code>/stremio</code> se prueba bajo esa ruta. Si ya es un <code>.json</code> se sondea solo esa URL.</p>
+              <span>Pega solo el enlace</span>
+              <input class="input input-lg" id="sdomain" type="text" inputmode="url" autocomplete="off" spellcheck="false"
+                     placeholder="mi-addon.beapup   ·   pelis.cc/stremio   ·   stremio://mi-addon.xyz/manifest.json"
+                     aria-describedby="sdomain-hint">
+              <p class="hint" id="sdomain-hint">Cualquier extensión (<code>.com</code>, <code>.cc</code>, <code>.beapup</code>, <code>.xyz</code>…) o enlace de Stremio. Se acepta tal cual: sin ruta se prueban las rutas habituales; si termina en <code>.json</code> se usa esa exacta.</p>
+              <p class="hint" id="sparseout" aria-live="polite"></p>
             </label>
 
             <div class="row-2">
@@ -386,15 +389,19 @@ table.scan .status{white-space:nowrap}
                   </div>
                   <p class="hint">Amplia añade <code>/config</code>, <code>/v1</code>, <code>/user</code>… y subdominios <code>addon/api/stremio</code>, útil con manifests personalizados. Tarda más.</p>
                 </div>
-                <label class="switch"><input type="checkbox" id="sscan" checked>Escanear el dominio al generar</label>
-                <label class="switch"><input type="checkbox" id="sendpoints" checked>Probar endpoints del addon (<code>/catalog</code>, <code>/stream</code>…) si hay manifest válido</label>
+                <label class="switch"><input type="checkbox" id="sscan">Escanear el enlace al generar (sale a la red)</label>
+                <label class="switch"><input type="checkbox" id="sendpoints">Probar endpoints del addon (<code>/catalog</code>, <code>/stream</code>…), requiere escaneo</label>
+                <p class="hint" style="margin:0">Sin estas casillas la app <b>no hace ninguna petición</b>: solo genera y previsualiza el manifest.</p>
                 <label class="switch"><input type="checkbox" id="sconfigurable" checked>Añadir <code>behaviorHints.configurable</code></label>
               </div>
             </details>
 
             <div class="actions">
-              <span class="hint">Solo dominios propios o con autorización.</span>
-              <button class="btn btn-primary" id="sgenerate" type="submit">Generar y escanear</button>
+              <span class="hint">Solo enlaces propios o con autorización. Sin pulsar nada más, no se contacta el servidor del addon.</span>
+              <div class="btn-group">
+                <button class="btn btn-soft" id="sscan-now" type="button" title="Sale a la red y comprueba el enlace">⚡ Escanear ahora</button>
+                <button class="btn btn-primary" id="sgenerate" type="submit">Generar manifest</button>
+              </div>
             </div>
             <div id="sstatus" role="status" aria-live="polite"></div>
           </form>
@@ -458,7 +465,7 @@ table.scan .status{white-space:nowrap}
       </div>
 
       <div class="card" style="margin-top:20px">
-        <div class="card-head"><span class="step">03</span><h2>Escaneo de rutas</h2><span class="spacer"></span><button class="btn btn-ghost btn-sm" id="srescan" type="button">↻ Escanear de nuevo</button></div>
+        <div class="card-head"><span class="step">03</span><h2>Escaneo de rutas</h2><span class="spacer"></span><span class="badge muted" id="sscanstate">sin escanear</span><button class="btn btn-ghost btn-sm" id="srescan" type="button">⚡ Escanear enlace</button></div>
         <div class="card-body">
           <div class="toolbar">
             <div class="filter" id="sfilter" role="group" aria-label="Filtrar por grupo">
@@ -782,12 +789,36 @@ function validateDomainField() {
     input.removeAttribute('aria-invalid');
     return true;
   }
-  const ok = DOMAIN_RE.test(value);
+  const clean = value.replace(/^stremio:\/\//i, 'https://');
+  const ok = DOMAIN_RE.test(clean);
   input.setAttribute('aria-invalid', String(!ok));
-  if (!ok) toast('warn', 'Dominio con formato dudoso', 'Se intentará igualmente, pero revisa que no tenga espacios ni rutas raras.', 4000);
+  if (!ok) toast('warn', 'Enlace con formato dudoso', 'Se intentará igualmente, pero revisa que no tenga espacios ni rutas raras.', 4000);
   return ok;
 }
 
+function previewLink() {
+  const out = $('sparseout');
+  if (!out) return;
+  const value = $('sdomain').value.trim();
+  if (!value) { out.textContent = ''; return; }
+  let url = value;
+  try {
+    if (/^stremio:\/\//i.test(url)) url = 'https://' + url.slice(10);
+    else if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
+    const u = new URL(url);
+    const host = u.hostname;
+    const tld = host.includes('.') ? host.split('.').pop() : '(sin extensión)';
+    const parts = [];
+    parts.push('Host: ' + host);
+    parts.push('extensión: .' + tld);
+    if (u.pathname && u.pathname !== '/') parts.push('ruta: ' + u.pathname.replace(/\/$/, ''));
+    parts.push(u.pathname.toLowerCase().endsWith('.json') ? 'se probará solo esa URL' : 'se probarán las rutas habituales bajo ese enlace');
+    out.textContent = parts.join(' · ');
+  } catch (_) {
+    out.textContent = 'Enlace no reconocido: pega algo como mi-addon.beapup o https://mi-addon.cc/stremio';
+  }
+}
+$('sdomain').addEventListener('input', previewLink);
 $('sdomain').addEventListener('blur', validateDomainField);
 $('sdomain').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('sform').requestSubmit(); });
 
@@ -800,9 +831,14 @@ $('sform').addEventListener('submit', async (e) => {
     $('sstatus').replaceChildren(notice('error', 'Escribe un dominio o la URL de un manifest.'));
     return;
   }
+  if (/\s/.test(domain)) {
+    $('sdomain').setAttribute('aria-invalid', 'true');
+    $('sstatus').replaceChildren(notice('error', 'El enlace tiene espacios o saltos de línea. Pega solo el enlace.'));
+    return;
+  }
   saveForm();
   $('sresults').hidden = true;
-  $('sstatus').replaceChildren(notice('', 'Generando el manifest…'));
+  $('sstatus').replaceChildren(notice('', 'Generando el manifest (sin contactar el enlace)…'));
   busy($('sgenerate'), true, 'Generando…');
   try {
     const data = await request('/api/stremio', {
@@ -815,7 +851,7 @@ $('sform').addEventListener('submit', async (e) => {
         routes: parseRoutes(),
         mode: scanMode(),
         scan: $('sscan').checked,
-        endpoints: $('sendpoints').checked
+        endpoints: $('sendpoints').checked && $('sscan').checked
       })
     });
     sreport = data;
@@ -830,8 +866,7 @@ $('sform').addEventListener('submit', async (e) => {
     } else if (s.probed && !s.valid) {
       toast('warn', 'El dominio no sirve un manifest válido', 'Generado el borrador; revisa el escaneo para ver por qué.');
     } else {
-      const wide = data.scan.summary.mode === 'wide';
-    toast('ok', 'Listo', s.valid ? 'Manifest válido encontrado en el dominio.' : (wide ? 'Manifest generado; búsqueda amplia sin coincidencias.' : 'Manifest generado.'));
+  
     }
     $('sresults').scrollIntoView({ behavior: 'smooth', block: 'start' });
   } catch (err) {
@@ -962,7 +997,14 @@ function renderScan() {
   box.replaceChildren();
   const scan = sreport && sreport.scan;
   if (!scan || !scan.summary.probed) {
-    box.append(notice('', 'Escaneo desactivado. Activa «Escanear el dominio» o pulsa «Escanear de nuevo».'));
+    box.append(notice('', 'Todavía no se ha escaneado nada: el manifest está generado y no se hizo ninguna petición al enlace. Pulsa «Escanear enlace» cuando quieras comprobarlo.'));
+    const start = document.createElement('button');
+    start.className = 'btn btn-primary';
+    start.type = 'button';
+    start.style.marginTop = '12px';
+    start.textContent = '⚡ Escanear ' + (($('sdomain').value || 'el enlace').trim());
+    start.onclick = rescan;
+    box.append(start);
     return;
   }
   const s = scan.summary;
@@ -1328,11 +1370,17 @@ function renderStremio() {
   renderInstall(sreport.install);
   renderValidation(sreport.validation || { checks: [], issues: [] });
   const s = sreport.scan && sreport.scan.summary ? sreport.scan.summary : {};
+  const scanned = !!(sreport.scan && sreport.scan.summary && sreport.scan.summary.probed);
+  const stateBadge = $('sscanstate');
+  if (stateBadge) {
+    stateBadge.textContent = scanned ? 'escaneado' : 'sin escanear';
+    stateBadge.className = 'badge ' + (scanned ? 'ok' : 'muted');
+  }
   $('sstats').replaceChildren(
     metric(sreport.validation && sreport.validation.valid ? '✓' : '!', 'manifest generado', sreport.validation && sreport.validation.valid ? 'ok' : 'warn'),
-    metric(s.valid ?? '—', 'rutas válidas', (s.valid ? 'ok' : '')),
-    metric(s.rejected ?? '—', 'rutas rechazadas', (s.rejected ? 'bad' : '')),
-    metric(s.tried ?? '—', 'rutas probadas', 'info')
+    metric(scanned ? (s.valid ?? 0) : '—', 'rutas válidas', (scanned && s.valid ? 'ok' : '')),
+    metric(scanned ? (s.rejected ?? 0) : '—', 'rutas rechazadas', (scanned && s.rejected ? 'bad' : '')),
+    metric(scanned ? (s.tried ?? 0) : '—', 'rutas probadas', 'info')
   );
   renderScan();
   renderContent();
@@ -1378,6 +1426,40 @@ async function rescan() {
   }
 }
 $('srescan').onclick = rescan;
+$('sscan-now').onclick = async () => {
+  const domain = $('sdomain').value.trim();
+  if (!domain) { $('sdomain').focus(); toast('warn', 'Pega un enlace', 'Ejemplo: mi-addon.beapup'); return; }
+  // Escanear directamente sin necesidad de generar antes.
+  if (!sreport) {
+    await scanCold(domain);
+    return;
+  }
+  rescan();
+};
+
+async function scanCold(domain) {
+  busy($('sscan-now'), true, 'Escaneando…');
+  $('sresults').hidden = true;
+  $('sstatus').replaceChildren(notice('', 'Escaneando el enlace (solo ahora, por tu orden)…'));
+  try {
+    const data = await request('/api/stremio', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, timeout: 120000,
+      body: JSON.stringify({ domain, options: readOptions(), routes: parseRoutes(), mode: scanMode(), scan: true, endpoints: $('sendpoints').checked })
+    });
+    sreport = data; smanifest = data.manifest; sfilterMode = 'all';
+    $('sresults').hidden = false;
+    renderStremio();
+    $('sstatus').replaceChildren();
+    const s = data.scan.summary;
+    toast(s.valid ? 'ok' : 'warn', s.valid ? 'Enlace con manifest' : 'Enlace revisado', s.valid + ' válida(s) · ' + s.rejected + ' rechazada(s) · ' + s.no_answer + ' sin respuesta');
+    $('sresults').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  } catch (err) {
+    $('sstatus').replaceChildren(notice('error', err.message));
+    toast('error', 'Escaneo fallido', err.message);
+  } finally {
+    busy($('sscan-now'), false);
+  }
+}
 
 async function testCustomUrl() {
   const url = $('smanifesturl').value.trim();

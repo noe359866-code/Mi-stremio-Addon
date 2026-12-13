@@ -29,6 +29,13 @@ class ProbeError(ValueError):
     pass
 
 
+class ResolveError(ProbeError):
+    """El host no resuelve por DNS (dominio inexistente o sin resolución).
+
+    No es un bloqueo SSRF: se informa como «sin respuesta».
+    """
+
+
 def validate_probe_url(url):
     p = urlsplit(url)
     if p.scheme not in ('http', 'https') or not p.hostname or p.username or p.password:
@@ -37,7 +44,7 @@ def validate_probe_url(url):
     try:
         addresses = socket.getaddrinfo(p.hostname, port, type=socket.SOCK_STREAM)
     except OSError:
-        raise ProbeError('No se pudo resolver el host.')
+        raise ResolveError('No se pudo resolver el host.')
     if not addresses or any(not ipaddress.ip_address(a[4][0]).is_global for a in addresses):
         raise ProbeError('Destino interno o privado: no se verifica (protección SSRF).')
 
