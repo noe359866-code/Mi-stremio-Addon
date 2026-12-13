@@ -64,13 +64,31 @@ class CandidateTests(unittest.TestCase):
         self.assertIn('https://ejemplo.com/manifest.json', urls)
         self.assertIn('https://ejemplo.com/stremio/manifest.json', urls)
         self.assertIn('https://www.ejemplo.com/manifest.json', urls)
-        self.assertIn('http://ejemplo.com/manifest.json', urls)
         self.assertEqual(len(urls), len(set(urls)))
+        self.assertIn('https://ejemplo.com/config/manifest.json', urls)
 
     def test_bounded(self):
         urls = build_candidates(normalize_target('sub.ejemplo.com/stremio'))
-        self.assertLessEqual(len(urls), 10)
+        self.assertLessEqual(len(urls), 16)
         self.assertTrue(all('/stremio/' in u for u in urls))
+
+    def test_personalized_routes_present(self):
+        urls = build_candidates(normalize_target('ejemplo.com'))
+        for route in ('/config/manifest.json', '/v1/manifest.json', '/user/manifest.json'):
+            self.assertIn('https://ejemplo.com' + route, urls)
+
+    def test_wide_mode_more_coverage(self):
+        auto = build_candidates(normalize_target('ejemplo.com'))
+        wide = build_candidates(normalize_target('ejemplo.com'), mode='wide')
+        self.assertGreater(len(wide), len(auto))
+        self.assertLessEqual(len(wide), 40)
+        self.assertIn('https://addon.ejemplo.com/manifest.json', wide)
+        self.assertIn('https://api.ejemplo.com/manifest.json', wide)
+        self.assertTrue(any(u.startswith('https://ejemplo.com/stremio/') and u.endswith('/manifest.json') for u in wide))
+
+    def test_wide_keeps_base_path(self):
+        urls = build_candidates(normalize_target('ejemplo.com/mi-addon'), mode='wide')
+        self.assertTrue(all('ejemplo.com/mi-addon' in u.split('://')[1].split('/manifest')[0] for u in urls if u.startswith('https://ejemplo.com')))
 
 
 class ValidateTests(unittest.TestCase):
@@ -260,7 +278,7 @@ class ScanTests(unittest.TestCase):
     def test_budget_skips_remaining(self):
         with patch('stremio_manifest.check_manifest_url',
                    return_value={'url': 'x', 'verdict': 'sin respuesta', 'valid': False}):
-            with patch('stremio_manifest.time.monotonic', side_effect=[0, 0, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999]):
+            with patch('stremio_manifest.time.monotonic', side_effect=[0] + [999] * 60):
                 scan = scan_target('ejemplo.com', deadline_seconds=5)
         self.assertTrue(any(c['verdict'] == 'omitida' for c in scan['candidates']))
 
@@ -297,7 +315,12 @@ class ExtraRouteTests(unittest.TestCase):
     def test_added_first(self):
         urls = build_candidates(normalize_target('ejemplo.com'), ['/custom/manifest.json'])
         self.assertEqual(urls[0], 'https://ejemplo.com/custom/manifest.json')
-        self.assertLessEqual(len(urls), 10)
+        self.assertLessEqual(len(urls), 16)
+
+    def test_absolute_manifest_url_kept(self):
+        urls = build_candidates(normalize_target('ejemplo.com'),
+                                ['https://otro.com/ruta/propia/manifest.json'])
+        self.assertEqual(urls[0], 'https://otro.com/ruta/propia/manifest.json')
 
 
 class EndpointTests(unittest.TestCase):

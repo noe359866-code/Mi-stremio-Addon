@@ -31,12 +31,58 @@ from urllib.error import HTTPError, URLError
 
 from api_probe import ProbeError, _ProbeRedirects, validate_probe_url
 
-MAX_CANDIDATES = 10
-PARALLEL = 5
+MAX_CANDIDATES = 16
+WIDE_CANDIDATES = 40
+MAX_EXTRA_ROUTES = 8
+PARALLEL = 8
 PER_TIMEOUT = 8
-TOTAL_BUDGET = 40
+TOTAL_BUDGET = 70
 MAX_BODY = 256 * 1024
-UA = 'APK-Lens-StremioManifest/1.1'
+UA = 'APK-Lens-StremioManifest/1.2'
+
+# Common manifest locations. Many addons only expose a custom path, so we try a
+# broad default set plus an optional "wide" search across typical route prefixes.
+COMMON_ROUTES = (
+    '/manifest.json',
+    '/stremio/manifest.json',
+    '/addon/manifest.json',
+    '/api/manifest.json',
+    '/manifest',
+    '/v1/manifest.json',
+    '/v2/manifest.json',
+    '/addon/manifest',
+    '/config/manifest.json',
+    '/configure/manifest.json',
+    '/user/manifest.json',
+    '/u/manifest.json',
+    '/me/manifest.json',
+    '/stremio/v1/manifest.json',
+    '/stremio/addon/manifest.json',
+)
+WIDE_ROUTES = (
+    '/manifest',
+    '/config/manifest.json',
+    '/configure/manifest.json',
+    '/user/manifest.json',
+    '/u/manifest.json',
+    '/me/manifest.json',
+    '/v1/manifest.json',
+    '/v2/manifest.json',
+    '/v3/manifest.json',
+    '/api/v1/manifest.json',
+    '/stremio/v1/manifest.json',
+    '/stremio/manifest',
+    '/stremio/config/manifest.json',
+    '/addon/manifest.json',
+    '/addon/v1/manifest.json',
+    '/catalog/manifest.json',
+    '/meta/manifest.json',
+    '/stream/manifest.json',
+    '/api/manifest',
+    '/api/addon/manifest.json',
+    '/manifest.json/',
+)
+WIDE_PREFIXES = ('/stremio', '/addon', '/api', '/v1', '/config', '/configure', '/user', '/u', '/me')
 
 RESOURCES = ('catalog', 'meta', 'stream', 'subtitles', 'addon_catalog')
 TYPES = ('movie', 'series', 'channel', 'tv')
@@ -83,8 +129,10 @@ def normalize_target(raw):
         raise ManifestError('La ruta de la URL contiene caracteres no admitidos.')
     is_manifest = path.lower().endswith('.json')
     base = '%s://%s%s' % (parts.scheme, netloc, path)
+    segments = [seg for seg in path.split('/') if seg]
     return {'input': raw.strip(), 'scheme': parts.scheme, 'host': host,
-            'netloc': netloc, 'path': path, 'url': base, 'is_manifest': is_manifest}
+            'netloc': netloc, 'path': path, 'url': base, 'is_manifest': is_manifest,
+            'segments': segments}
 
 
 def manifest_url_for(target):
@@ -99,12 +147,16 @@ def manifest_url_for(target):
 ROUTE_RE = re.compile(r'^/[A-Za-z0-9._~%/:-]{0,120}$')
 
 
-def clean_extra_routes(routes, limit=4):
-    """Normaliza rutas personalizadas: 'stremio/manifest.json' → '/stremio/manifest.json'."""
+def clean_extra_routes(routes, limit=MAX_EXTRA_ROUTES, allow_absolute=False):
+    """Normaliza rutas: 'config/manifest.json' → '/config/manifest.json'.
+
+    Con ``allow_absolute`` acepta también URLs de manifest completas (se validan
+    como cualquier destino y cuentan como rutas personalizadas).
+    """
     if routes is None:
         return []
     if isinstance(routes, str):
-        routes = routes.replace('\n', ',').split(',')
+        routes = re.split(r'[\n,]+', routes)
     if not isinstance(routes, (list, tuple)):
         raise ManifestError('Las rutas personalizadas deben ser una lista de textos.')
     cleaned = []
@@ -113,41 +165,97 @@ def clean_extra_routes(routes, limit=4):
         if not route:
             continue
         if '://' in route or route.startswith('//'):
-            raise ManifestError('Las rutas personalizadas no llevan dominio: usa solo la ruta, p. ej. /manifest.json.')
-        if not route.startswith('/'):
-            route = '/' + route
-        if '..' in route or not ROUTE_RE.match(route):
-            raise ManifestError('Ruta personalizada no válida: %s' % route[:60])
-        if route not in cleaned:
-            cleaned.append(route)
+            if not allow_absolute:
+                raise ManifestError('Las rutas personalizadas no llevan dominio: usa solo la ruta, p. ej. /config/manifest.json.')
+            try:
+                url = normalize_manifest_url(route)
+            except ManifestError as exc:
+                raise ManifestError('URL personalizada no válida: %s' % exc)
+            if url not in cleaned:
+                cleaned.append(url)
+        else:
+            if not route.startswith('/'):
+                route = '/' + route
+            if '..' in route or not ROUTE_RE.match(route):
+                raise ManifestError('Ruta personalizada no válida: %s' % route[:60])
+            if route not in cleaned:
+                cleaned.append(route)
         if len(cleaned) >= limit:
             break
     return cleaned
 
 
-def build_candidates(target, extra_routes=None):
-    """URLs de manifest a sondear, acotadas y sin duplicados."""
+def normalize_manifest_url(raw):
+    """Valida una URL absoluta http(s) de manifest (para pegar una ruta propia)."""
+    text = (raw or '').strip()
+    parts = urlsplit(text if '://' in text else 'https://' + text)
+    if parts.scheme not in ('http', 'https') or not parts.hostname:
+        raise ManifestError('URL no válida: usa http(s) y un host.')
+    if parts.username or parts.password:
+        raise ManifestError('No incluyas usuario ni contraseña en la URL.')
+    host = parts.hostname.lower().strip('.')
+    if not HOST_RE.match(host):
+        raise ManifestError('El host de la URL no es válido.')
+    try:
+        port = parts.port
+    except ValueError:
+        raise ManifestError('El puerto de la URL no es válido.')
+    netloc = host if port is None else '%s:%d' % (host, port)
+    path = (parts.path or '').rstrip('/') or '/manifest.json'
+    if '..' in path or not ROUTE_RE.match(path):
+        raise ManifestError('La ruta de la URL no es válida.')
+    return '%s://%s%s' % (parts.scheme, netloc, path)
+
+
+def build_candidates(target, extra_routes=None, mode='auto'):
+    """URLs de manifest a sondear, acotadas y sin duplicados.
+
+    ``mode``:
+      * ``auto``: rutas comunes bajo la base dada (por defecto).
+      * ``wide``: además, prefijos habituales (/stremio, /addon, /v1…) y
+        subdominios addon/api/stremio. Más peticiones, más cobertura.
+    """
     if target['is_manifest']:
         return [target['url']]
+    mode = 'wide' if str(mode).lower() == 'wide' else 'auto'
     scheme, netloc, path = target['scheme'], target['netloc'], target['path']
-    urls = ['%s://%s%s%s' % (scheme, netloc, path, route)
-            for route in clean_extra_routes(extra_routes)]
-    suffixes = ('/manifest.json',) if path else (
-        '/manifest.json', '/stremio/manifest.json', '/addon/manifest.json', '/api/manifest.json')
-    for suffix in suffixes:
-        urls.append('%s://%s%s%s' % (scheme, netloc, path, suffix))
+    limit = WIDE_CANDIDATES if mode == 'wide' else MAX_CANDIDATES
+    urls = []
+    # Explicit routes win, including full manifest URLs on other paths/hosts.
+    for route in clean_extra_routes(extra_routes, allow_absolute=True):
+        if '://' in route:
+            urls.append(route)
+        else:
+            urls.append('%s://%s%s%s' % (scheme, netloc, path, route))
     host = target['host']
-    if not path and not host.startswith('www.') and '.' in host:
-        for suffix in ('/manifest.json', '/stremio/manifest.json'):
-            urls.append('https://www.%s%s' % (host, suffix))
+    bases = [path]
+    for base in bases:
+        for route in COMMON_ROUTES:
+            urls.append('%s://%s%s%s' % (scheme, netloc, base, route))
+    # Alternate entry points: www, subdomains and http, before the wide sweep.
+    if not host.startswith('www.') and '.' in host:
+        for route in ('/manifest.json', '/stremio/manifest.json'):
+            urls.append('https://www.%s%s%s' % (host, path, route))
+    if mode == 'wide' and not path:
+        for sub in ('addon', 'api', 'stremio'):
+            if sub not in host.split('.'):
+                for route in ('/manifest.json', '/stremio/manifest.json'):
+                    urls.append('https://%s.%s%s%s' % (sub, host, path, route))
     if scheme == 'https':
         urls.append('http://%s%s/manifest.json' % (netloc, path))
+    # Wide sweep: custom paths under typical prefixes.
+    if mode == 'wide' and not path:
+        for prefix in WIDE_PREFIXES:
+            for route in WIDE_ROUTES:
+                if route.startswith(prefix + '/'):
+                    continue
+                urls.append('%s://%s%s%s' % (scheme, netloc, prefix, route))
     seen, unique = set(), []
     for url in urls:
         if url not in seen:
             seen.add(url)
             unique.append(url)
-    return unique[:MAX_CANDIDATES]
+    return unique[:limit]
 
 
 # --------------------------------------------------------------------------
@@ -534,10 +642,10 @@ def _scan_one(url, deadline):
     return check_manifest_url(url)
 
 
-def scan_target(raw, deadline_seconds=TOTAL_BUDGET, extra_routes=None):
+def scan_target(raw, deadline_seconds=TOTAL_BUDGET, extra_routes=None, mode='auto'):
     """Escanea las rutas candidatas en paralelo dentro de un presupuesto de tiempo."""
     target = normalize_target(raw)
-    candidates = build_candidates(target, extra_routes)
+    candidates = build_candidates(target, extra_routes, mode)
     deadline = time.monotonic() + max(5, deadline_seconds)
     workers = max(1, min(PARALLEL, len(candidates)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -556,10 +664,13 @@ def scan_target(raw, deadline_seconds=TOTAL_BUDGET, extra_routes=None):
         'rejected': len(rejected),
         'no_answer': len(no_answer),
         'blocked': len(blocked),
-        'note': ('Escaneo en paralelo de hasta %d rutas (timeout %ds, presupuesto %ds); '
+        'mode': 'wide' if str(mode).lower() == 'wide' else 'auto',
+        'note': ('Escaneo %s en paralelo (hasta %d rutas, %ds por petición, %ds de presupuesto); '
                  'no se envían credenciales. Que una URL responda no confirma que el addon '
                  'funcione en Stremio ni autoriza su uso.'
-                 % (MAX_CANDIDATES, PER_TIMEOUT, TOTAL_BUDGET)),
+                 % ('amplio' if str(mode).lower() == 'wide' else 'de rutas habituales',
+                    WIDE_CANDIDATES if str(mode).lower() == 'wide' else MAX_CANDIDATES,
+                    PER_TIMEOUT, TOTAL_BUDGET)),
     }
     return {'target': target, 'candidates': results, 'summary': summary, 'install': install_links(install_url)}
 
@@ -678,11 +789,11 @@ def install_links(manifest_url):
     }
 
 
-def build_report(raw, options=None, scan=True, extra_routes=None, endpoints=False):
+def build_report(raw, options=None, scan=True, extra_routes=None, endpoints=False, mode='auto'):
     """Escaneo del dominio (opt-in) + manifest generado + validación."""
     target = normalize_target(raw)
     if scan:
-        report = scan_target(target['input'], extra_routes=extra_routes)
+        report = scan_target(target['input'], extra_routes=extra_routes, mode=mode)
     else:
         report = {'candidates': [], 'summary': {'probed': 0, 'valid': 0, 'rejected': 0,
                                                'no_answer': 0, 'blocked': 0,
@@ -710,6 +821,7 @@ def build_report(raw, options=None, scan=True, extra_routes=None, endpoints=Fals
 
 
 __all__ = ['ManifestError', 'RESOURCES', 'TYPES', 'build_candidates', 'build_report',
+           'COMMON_ROUTES', 'WIDE_ROUTES', 'normalize_manifest_url', 'MAX_CANDIDATES', 'WIDE_CANDIDATES',
            'check_endpoint', 'clean_extra_routes', 'probe_endpoints', 'suggest_endpoints',
            'check_manifest_url', 'default_addon_id', 'generate_manifest', 'install_links',
            'manifest_url_for', 'normalize_target', 'scan_target', 'validate_manifest',

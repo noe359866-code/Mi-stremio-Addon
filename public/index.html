@@ -356,9 +356,16 @@ details.advanced .advanced-body{padding:0 13px 14px;display:grid;gap:14px}
               <summary>Opciones avanzadas de escaneo</summary>
               <div class="advanced-body">
                 <label class="field"><span>Rutas personalizadas</span>
-                  <textarea class="input" id="sroutes" rows="2" placeholder="/stremio/manifest.json, /v1/manifest.json" spellcheck="false"></textarea>
-                  <p class="hint">Solo rutas, sin dominio. Separadas por coma o salto de línea. Máximo 4.</p>
+                  <textarea class="input" id="sroutes" rows="2" placeholder="/config/manifest.json, https://addon.midominio.com/propio/manifest.json" spellcheck="false"></textarea>
+                  <p class="hint">Rutas (<code>/mi-ruta/manifest.json</code>) o URLs completas. Separadas por coma o salto de línea. Máximo 8. Van primero.</p>
                 </label>
+                <div class="field"><span>Alcance del escaneo</span>
+                  <div class="chips" id="smode" role="radiogroup" aria-label="Alcance del escaneo">
+                    <label class="chip"><input type="radio" name="smode" value="auto" checked>Normal · 16 rutas</label>
+                    <label class="chip"><input type="radio" name="smode" value="wide">Amplia · 40 rutas</label>
+                  </div>
+                  <p class="hint">Amplia añade <code>/config</code>, <code>/v1</code>, <code>/user</code>… y subdominios <code>addon/api/stremio</code>, útil con manifests personalizados. Tarda más.</p>
+                </div>
                 <label class="switch"><input type="checkbox" id="sscan" checked>Escanear el dominio al generar</label>
                 <label class="switch"><input type="checkbox" id="sendpoints" checked>Probar endpoints del addon (<code>/catalog</code>, <code>/stream</code>…) si hay manifest válido</label>
                 <label class="switch"><input type="checkbox" id="sconfigurable" checked>Añadir <code>behaviorHints.configurable</code></label>
@@ -381,7 +388,7 @@ details.advanced .advanced-body{padding:0 13px 14px;display:grid;gap:14px}
           <div class="mini"><h4><span class="badge warn">con avisos</span></h4><p>Cumple lo obligatorio, pero usa tipos o recursos no estándar, declara catálogos incoherentes o redirige a HTTP.</p></div>
           <div class="mini"><h4><span class="badge bad">rechazada</span></h4><p>Responde HTML o login, JSON que no es manifest, campos obligatorios ausentes o 404/403/5xx/timeout.</p></div>
           <div class="mini"><h4><span class="badge muted">bloqueada</span></h4><p>Destino privado o URL con credenciales. El escaneo es opt-in y nunca envía credenciales.</p></div>
-          <p class="hint">Máximo 10 rutas, en paralelo, 8 s por petición y 40 s de presupuesto total.</p>
+          <p class="hint">Normal: 16 rutas · Amplia: hasta 40, en paralelo, 8 s por petición y 70 s de presupuesto total.</p>
         </div>
       </aside>
     </div>
@@ -404,6 +411,14 @@ details.advanced .advanced-body{padding:0 13px 14px;display:grid;gap:14px}
           <div class="card-body stack">
             <div class="btn-group" id="sinstall"></div>
             <p class="hint" id="sinstallnote"></p>
+            <label class="field" style="margin-top:4px">
+              <span>¿Tu manifest vive en una ruta propia?</span>
+              <div class="btn-group" style="flex-wrap:nowrap">
+                <input class="input" id="smanifesturl" type="url" placeholder="https://mi-dominio.com/mi-ruta/manifest.json" autocomplete="off" spellcheck="false">
+                <button class="btn btn-soft btn-sm" id="stesturl" type="button">Probar</button>
+              </div>
+              <p class="hint">Se comprueba esa URL exacta (con latencia y veredicto) y, si es válida, pasa a ser el manifest de instalación.</p>
+            </label>
           </div>
         </div>
         <div class="card" style="grid-column:span 1">
@@ -676,7 +691,12 @@ function readChecks(id) {
 
 function parseRoutes() {
   const raw = $('sroutes').value || '';
-  return raw.split(/[\n,]/).map(x => x.trim()).filter(Boolean);
+  return raw.split(/[\n,]+/).map(x => x.trim()).filter(Boolean);
+}
+
+function scanMode() {
+  const picked = document.querySelector('#smode input:checked');
+  return picked ? picked.value : 'auto';
 }
 
 function readOptions() {
@@ -696,7 +716,7 @@ function saveForm() {
   try {
     localStorage.setItem('apklens.stremio', JSON.stringify({
       domain: $('sdomain').value, options: readOptions(),
-      routes: $('sroutes').value, scan: $('sscan').checked, endpoints: $('sendpoints').checked
+      routes: $('sroutes').value, mode: scanMode(), scan: $('sscan').checked, endpoints: $('sendpoints').checked
     }));
   } catch (_) {}
 }
@@ -716,6 +736,10 @@ function restoreForm() {
     if (Array.isArray(o.resources)) document.querySelectorAll('#sresources input').forEach(i => i.checked = o.resources.includes(i.value));
     if (Array.isArray(o.types)) document.querySelectorAll('#stypes input').forEach(i => i.checked = o.types.includes(i.value));
     if (saved.routes) $('sroutes').value = saved.routes;
+    if (saved.mode === 'wide') {
+      const wide = document.querySelector('#smode input[value="wide"]');
+      if (wide) wide.checked = true;
+    }
     if (typeof saved.scan === 'boolean') $('sscan').checked = saved.scan;
     if (typeof saved.endpoints === 'boolean') $('sendpoints').checked = saved.endpoints;
   } catch (_) {}
@@ -759,6 +783,7 @@ $('sform').addEventListener('submit', async (e) => {
         domain,
         options: readOptions(),
         routes: parseRoutes(),
+        mode: scanMode(),
         scan: $('sscan').checked,
         endpoints: $('sendpoints').checked
       })
@@ -775,7 +800,8 @@ $('sform').addEventListener('submit', async (e) => {
     } else if (s.probed && !s.valid) {
       toast('warn', 'El dominio no sirve un manifest válido', 'Generado el borrador; revisa el escaneo para ver por qué.');
     } else {
-      toast('ok', 'Listo', s.valid ? 'Manifest válido encontrado en el dominio.' : 'Manifest generado.');
+      const wide = data.scan.summary.mode === 'wide';
+    toast('ok', 'Listo', s.valid ? 'Manifest válido encontrado en el dominio.' : (wide ? 'Manifest generado; búsqueda amplia sin coincidencias.' : 'Manifest generado.'));
     }
     $('sresults').scrollIntoView({ behavior: 'smooth', block: 'start' });
   } catch (err) {
@@ -834,6 +860,7 @@ function renderInstall(install) {
   row.append(code, copy);
   urlBox.append(label, row);
   box.append(urlBox);
+  if (!$('smanifesturl').value && install && install.manifest) $('smanifesturl').placeholder = install.manifest;
   $('sinstallnote').textContent = 'La instalación solo funcionará cuando esa URL devuelva este JSON desde tu servidor. Generar aquí no publica nada.';
 }
 
@@ -1081,7 +1108,7 @@ async function rescan() {
   try {
     const data = await request('/api/stremio/scan', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, timeout: 90000,
-      body: JSON.stringify({ domain, routes: parseRoutes() })
+      body: JSON.stringify({ domain, routes: parseRoutes(), mode: scanMode() })
     });
     sreport.scan = { candidates: data.candidates, summary: data.summary };
     sreport.install = data.install;
@@ -1095,6 +1122,37 @@ async function rescan() {
   }
 }
 $('srescan').onclick = rescan;
+
+async function testCustomUrl() {
+  const url = $('smanifesturl').value.trim();
+  if (!url) { toast('warn', 'Falta la URL', 'Pega la URL completa de tu manifest personalizado.'); return; }
+  busy($('stesturl'), true, 'Probando…');
+  try {
+    const data = await request('/api/stremio/scan', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, timeout: 30000,
+      body: JSON.stringify({ domain: url })
+    });
+    const result = (data.candidates || [])[0];
+    if (!result) throw new RequestError('El servidor no devolvió resultado para esa URL.', 0, false);
+    if (result.valid) {
+      sreport.scan = { candidates: [result], summary: { ...data.summary, tried: 1 } };
+      sreport.install = data.install;
+      $('sdomain').value = url;
+      $('sdomain').removeAttribute('aria-invalid');
+      saveForm();
+      renderStremio();
+      toast('ok', 'Manifest válido', 'Esa URL ya es la del manifest de instalación.');
+    } else {
+      toast('warn', 'Esa URL no sirve un manifest válido', result.detail || 'Revisa la ruta o el contenido.');
+    }
+  } catch (err) {
+    toast('error', 'No se pudo probar la URL', err.message);
+  } finally {
+    busy($('stesturl'), false);
+  }
+}
+$('stesturl').onclick = testCustomUrl;
+$('smanifesturl').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); testCustomUrl(); } });
 
 async function copyJson() {
   if (!smanifest) return;

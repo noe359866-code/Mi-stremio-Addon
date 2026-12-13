@@ -142,10 +142,12 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(options, dict):
                 raise ValueError('"options" debe ser un objeto.')
             extra_routes = payload.get('routes')
+            mode = payload.get('mode') if payload.get('mode') in ('auto', 'wide') else 'auto'
             data = build_report(payload['domain'], options,
                                 scan=payload.get('scan') is not False,
                                 extra_routes=extra_routes,
-                                endpoints=payload.get('endpoints') is True)
+                                endpoints=payload.get('endpoints') is True,
+                                mode=mode)
             self.reply(200, json.dumps(data).encode())
         except ManifestError as exc:
             self.error(400, str(exc))
@@ -163,7 +165,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.connection.settimeout(120)
             payload = self._stremio_payload()
-            data = scan_target(payload['domain'], extra_routes=payload.get('routes'))
+            mode = payload.get('mode') if payload.get('mode') in ('auto', 'wide') else 'auto'
+            data = scan_target(payload['domain'], extra_routes=payload.get('routes'), mode=mode)
             self.reply(200, json.dumps({'candidates': data['candidates'],
                                         'summary': data['summary'],
                                         'install': data['install']}).encode())
