@@ -93,3 +93,28 @@ class StructuredIntegrationTests(unittest.TestCase):
 
 
 if __name__ == '__main__': unittest.main()
+
+
+class InventoryTests(unittest.TestCase):
+    def test_permissions_and_files(self):
+        from fixtures import manifest_tree, axml_bytes, dex_bytes
+        manifest = axml_bytes(manifest_tree(permissions=['android.permission.CAMERA']))
+        files = {'AndroidManifest.xml': manifest, 'assets/': b'',
+                 'assets/video.mp4': b'x' * 4000, 'classes.dex': dex_bytes(['android.permission.READ_SMS']),
+                 'lib/arm64-v8a/libapp.so': b'123', 'lib/x86/libapp.so': b'1234'}
+        report = analyze(apk(files), 'app.apk')
+        details = {p['name']: p for p in report['permission_details']}
+        self.assertTrue(details['android.permission.CAMERA']['declared'])
+        self.assertFalse(details['android.permission.READ_SMS']['declared'])
+        self.assertEqual(report['summary']['declared_sensitive'], 1)
+        self.assertEqual(report['files_total'], 5)
+        inv = report['inventory']
+        self.assertEqual(inv['expanded_bytes'], sum(map(len, files.values())))
+        self.assertEqual(inv['largest'][0]['file'], 'assets/video.mp4')
+        self.assertEqual(inv['native']['arm64-v8a'], {'count': 1, 'bytes': 3})
+        self.assertEqual(inv['groups']['Bibliotecas nativas']['bytes'], 7)
+
+    def test_unparsed_manifest_marks_declaration_unknown(self):
+        report = analyze(apk({'AndroidManifest.xml': b'android.permission.READ_MEDIA_AUDIO'}), 'app.apk')
+        self.assertIsNone(report['permission_details'][0]['declared'])
+        self.assertTrue(report['permission_details'][0]['sensitive'])

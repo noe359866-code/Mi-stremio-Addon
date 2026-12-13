@@ -5,8 +5,9 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from analyzer import analyze, MAX_UPLOAD
+from downloader import download
 from api_probe import verify_candidates, MAX_PROBES
-from stremio_manifest import (ManifestError, build_report, probe_endpoints,
+from stremio_manifest import (ManifestError, build_report, inspect_addon, probe_endpoints,
                               scan_target)
 
 ROOT = Path(__file__).parent / 'public'
@@ -51,12 +52,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(data)))
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
-        self.send_header('X-Frame-Options', 'DENY')
+        ancestors = "'none'"
+        if os.environ.get('ARENA_PREVIEW') == '1':
+            ancestors = 'https://arena.ai https://*.arena.ai'
+        else:
+            self.send_header('X-Frame-Options', 'DENY')
         self.send_header('Cache-Control', 'no-store')
         self.send_header('Content-Security-Policy',
                          "default-src 'self'; script-src 'self' 'unsafe-inline'; "
                          "style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; "
-                         "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+                         f"connect-src 'self'; frame-ancestors {ancestors}; base-uri 'none'")
         self.end_headers()
         self.wfile.write(data)
 
@@ -74,6 +79,11 @@ class Handler(BaseHTTPRequestHandler):
                 'rate_limit': RATE_LIMIT,
                 'public_dir': ROOT.is_dir(),
             }).encode())
+        assets = {'/style.css': 'text/css; charset=utf-8', '/brand.svg': 'image/svg+xml',
+                  '/inter.woff2': 'font/woff2', '/terrain.webp': 'image/webp',
+                  '/licenses.txt': 'text/plain; charset=utf-8'}
+        if path in assets:
+            return self.reply(200, (ROOT / path[1:]).read_bytes(), assets[path])
         if path not in ('/', '/index.html'):
             return self.reply(404, b'Not found', 'text/plain; charset=utf-8')
         self.reply(200, (ROOT / 'index.html').read_bytes(), 'text/html; charset=utf-8')
@@ -97,12 +107,19 @@ class Handler(BaseHTTPRequestHandler):
         except (UnicodeDecodeError, ValueError):
             raise ValueError('El cuerpo debe ser JSON UTF-8 válido.')
 
-    def _analyze(self):
+    def _analyze(self, remote=False):
         if not LOCK.acquire(blocking=False):
             return self.error(429, 'Hay otro análisis en curso. Intenta de nuevo.')
         try:
             self.connection.settimeout(90)
-            blob = self._read_body(MAX_UPLOAD)
+            if remote:
+                payload = self._json_body(8192)
+                url = payload.get('url') if isinstance(payload, dict) else None
+                if not isinstance(url, str) or not url.strip() or len(url) > 4096:
+                    raise ValueError('Se requiere una URL HTTPS pública de APK.')
+                blob = download(url.strip())
+            else:
+                blob = self._read_body(MAX_UPLOAD)
             result = analyze(blob, 'archivo.apk')
             self.reply(200, json.dumps(result).encode())
         except ValueError as exc:
@@ -145,6 +162,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.connection.settimeout(120)
             payload = self._stremio_payload()
+            if payload.get('inspect') is True and payload.get('scan') is True:
+                data = inspect_addon(payload['domain'], payload.get('limit', 100))
+                return self.reply(200, json.dumps(data).encode())
             options = payload.get('options') or {}
             if not isinstance(options, dict):
                 raise ValueError('"options" debe ser un objeto.')
@@ -209,13 +229,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = (self.path or '').split('?', 1)[0]
-        if path not in ('/api/analyze', '/api/verify', '/api/stremio',
+        if path not in ('/api/analyze', '/api/analyze-url', '/api/verify', '/api/stremio',
                         '/api/stremio/scan', '/api/stremio/endpoints'):
             return self.reply(404, b'{}')
         if rate_limited(self.client_address[0]):
             return self.error(429, 'Demasiadas peticiones seguidas. Espera un minuto e inténtalo de nuevo.')
-        if path == '/api/analyze':
-            return self._analyze()
+        if path in ('/api/analyze', '/api/analyze-url'):
+            return self._analyze(remote=path == '/api/analyze-url')
         if path == '/api/verify':
             return self._verify()
         if path == '/api/stremio':

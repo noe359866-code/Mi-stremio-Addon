@@ -42,3 +42,20 @@ class StremioOptInTests(unittest.TestCase):
         import server
         src = inspect.getsource(server.Handler._stremio)
         self.assertIn("scan=payload.get('scan') is True", src)
+
+
+class RemoteApkTests(unittest.TestCase):
+    def test_remote_apk(self):
+        import server
+        from test_analyzer import apk
+        from unittest.mock import Mock
+        handler = Mock()
+        url = 'https://example.org/app.apk'
+        handler._json_body.return_value = {'url': url}
+        with patch('server.download', return_value=apk({'AndroidManifest.xml': 'test'})) as download:
+            server.Handler._analyze(handler, remote=True)
+        download.assert_called_once_with(url)
+        status, body = handler.reply.call_args.args
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)['files_scanned'], 1)
+        self.assertNotIn(url.encode(), body)
