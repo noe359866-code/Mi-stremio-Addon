@@ -7,6 +7,7 @@ from pathlib import Path
 from analyzer import analyze, MAX_UPLOAD
 from downloader import download
 from api_probe import verify_candidates, MAX_PROBES
+from magnet_search import connect_origins, fetch_json, target_url
 from stremio_manifest import (ManifestError, build_report, inspect_addon, probe_endpoints,
                               scan_target)
 
@@ -22,9 +23,14 @@ RATE_HITS = {}
 RATE_LOCK = threading.Lock()
 
 
-def rate_limited(ip):
-    """Return True when the client exceeded RATE_LIMIT requests in RATE_WINDOW."""
-    if RATE_LIMIT <= 0:
+def rate_limited(ip, limit=None):
+    """Return True when the client exceeded `limit` requests in RATE_WINDOW.
+
+    `limit` defaults to RATE_LIMIT; callers may pass a custom quota (the
+    magnetos proxy allows more requests than the heavy analysis endpoints)."""
+    if limit is None:
+        limit = RATE_LIMIT
+    if limit <= 0:
         return False
     now = time.monotonic()
     with RATE_LOCK:
@@ -34,7 +40,7 @@ def rate_limited(ip):
         if len(RATE_HITS) > 5000:  # keep memory bounded
             RATE_HITS.clear()
             RATE_HITS[ip] = hits
-        return len(hits) > RATE_LIMIT
+        return len(hits) > limit
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -61,7 +67,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Security-Policy',
                          "default-src 'self'; script-src 'self' 'unsafe-inline'; "
                          "style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; "
-                         f"connect-src 'self'; frame-ancestors {ancestors}; base-uri 'none'")
+                         f"connect-src 'self' {connect_origins()}; "
+                         f"frame-ancestors {ancestors}; base-uri 'none'")
         self.end_headers()
         self.wfile.write(data)
 
@@ -70,6 +77,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = (self.path or '').split('?', 1)[0]
+        if path.startswith('/api/magnets/'):
+            return self._magnet_proxy(path)
         if path in ('/healthz', '/health'):
             return self.reply(200, json.dumps({
                 'ok': True,
@@ -81,12 +90,32 @@ class Handler(BaseHTTPRequestHandler):
             }).encode())
         assets = {'/style.css': 'text/css; charset=utf-8', '/brand.svg': 'image/svg+xml',
                   '/inter.woff2': 'font/woff2', '/terrain.webp': 'image/webp',
-                  '/licenses.txt': 'text/plain; charset=utf-8'}
+                  '/licenses.txt': 'text/plain; charset=utf-8',
+                  '/magnetos.css': 'text/css; charset=utf-8',
+                  '/magnetos.js': 'text/javascript; charset=utf-8'}
         if path in assets:
             return self.reply(200, (ROOT / path[1:]).read_bytes(), assets[path])
-        if path not in ('/', '/index.html'):
-            return self.reply(404, b'Not found', 'text/plain; charset=utf-8')
-        self.reply(200, (ROOT / 'index.html').read_bytes(), 'text/html; charset=utf-8')
+        if path in ('/', '/index.html'):
+            return self.reply(200, (ROOT / 'index.html').read_bytes(), 'text/html; charset=utf-8')
+        if path in ('/magnetos', '/magnetos/'):
+            return self.reply(200, (ROOT / 'magnetos.html').read_bytes(), 'text/html; charset=utf-8')
+        return self.reply(404, b'Not found', 'text/plain; charset=utf-8')
+
+    def _magnet_proxy(self, path):
+        # GET /api/magnets/<clave>/<ruta-stremio>.json — proxy acotado a los
+        # orígenes fijos de magnet_search (evita SSRF / proxy abierto).
+        if rate_limited(self.client_address[0], limit=max(60, RATE_LIMIT * 3)):
+            return self.error(429, 'Demasiadas peticiones seguidas. Espera un minuto e inténtalo de nuevo.')
+        key, _, sub = path[len('/api/magnets/'):].partition('/')
+        url = target_url(key, sub)
+        if not url:
+            return self.error(400, 'Origen o ruta no permitidos.')
+        try:
+            self.connection.settimeout(25)
+            data = fetch_json(url)
+        except Exception:
+            return self.error(502, 'No se pudo consultar el origen. Inténtalo de nuevo.')
+        self.reply(200, json.dumps(data, ensure_ascii=False).encode('utf-8'))
 
     def _read_body(self, limit):
         length = int(self.headers.get('Content-Length', '0') or 0)

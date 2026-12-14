@@ -10,6 +10,33 @@ python server.py
 
 Abre el puerto 3000. Para pruebas: `python -m unittest discover -s tests -v`.
 
+## Buscador de magnetos
+
+En **Magnetos** (`/magnetos`) buscas por nombre de película, serie o anime y se
+listan los enlaces magnéticos con audio en **español** y **castellano** (incluye
+latino, dual y, opcionalmente, VOSE con subtítulos en español).
+
+- **Fuentes**: Magnetar (`7e2a912be9c9-magnetar.baby-beamup.club`), Torrentio
+  (`torrentio.strem.fun`), Peerflix (`peerflix.mov`) y Meteor
+  (`meteorfortheweebs.midnightignite.me/stremio`), consultados en paralelo.
+- **Metadatos**: Cinemeta (películas y series, IDs `tt…`) y Anime Kitsu (anime,
+  IDs `kitsu:…`). Se aceptan IDs directos en el buscador. Las series y el anime
+  permiten elegir temporada y episodio.
+- **Filtro de idioma**: se detectan español/castellano por banderas (🇪🇸🇲🇽…),
+  etiquetas (`Castellano`, `Latino`, `Dual`, `[Esp]`…), campos estructurados de
+  cada addon y webs de origen en español (Wolfmax4k, MejorTorrent, Cinecalidad…).
+  Sin marcas de español, el enlace no se muestra.
+- **Filas únicas**: el mismo torrent devuelto por varios addons se combina en
+  una fila con todos sus orígenes. Cada fila ofrece *Abrir* (magnet hacia tu
+  cliente), *Copiar magnet* e *Infohash*, y hay un botón para copiar todos los
+  magnetes filtrados a la vez.
+
+El navegador consulta los addons directamente (usan CORS, igual que Stremio
+Web). Como respaldo, `GET /api/magnets/<clave>/<ruta>` proxya las rutas
+`catalog|meta|stream/*.json` contra los orígenes fijos de `magnet_search.py`
+(no es un proxy abierto; las rutas se validan). El CSP de las páginas permite
+`connect-src` solo hacia esos orígenes.
+
 ## Analizar un enlace público
 
 En **Enlaces y Stremio** pega un enlace y pulsa Enter. Se consulta la URL HTTP(S)
