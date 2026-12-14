@@ -32,6 +32,8 @@ code{font-family:var(--mono);font-size:.92em;background:var(--surface-2);border:
 :focus-visible{outline:2px solid var(--accent);outline-offset:3px;border-radius:6px}
 .header,.footer{display:flex;align-items:center;padding-inline:max(var(--gutter),calc((100vw - var(--width))/2));background:var(--surface)}
 .header{border-bottom:1px solid var(--line);gap:24px;min-height:76px}
+a.seg-btn{text-decoration:none}
+a.seg-btn:hover{text-decoration:none}
 .brand,.seg-btn,.utilities,.pill,.plain,.field-line,.quantity,.hero-label,.stepper,.paste,.note,.utility-link{display:flex;align-items:center}
 .brand{gap:10px;font-size:22px;font-weight:760;letter-spacing:-.95px;white-space:nowrap}
 .brand img{width:38px;height:40px}

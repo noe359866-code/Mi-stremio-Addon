@@ -9,7 +9,7 @@ WORKDIR /app
 
 # Solo código y recursos estáticos; las pruebas y la documentación no hacen falta.
 COPY server.py analyzer.py api_candidates.py api_probe.py axml.py certs.py \
-     cli.py dex.py downloader.py known_domains.py reporting.py \
+     cli.py dex.py downloader.py known_domains.py magnet_search.py reporting.py \
      stremio_manifest.py /app/
 COPY public /app/public
 
